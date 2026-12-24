@@ -317,23 +317,43 @@ fn extract_logprobs(choice: &Value, out_lps: &mut Vec<f64>, out_tids: &mut Vec<i
     }
 }
 
+fn extract_prompt_token_ids(root: &Value, choice: Option<&Value>) -> Vec<i64> {
+    let top = extract_i64_array(root.get("prompt_token_ids"));
+    if !top.is_empty() {
+        return top;
+    }
+    if let Some(c) = choice {
+        let from_choice = extract_i64_array(c.get("prompt_token_ids"));
+        if !from_choice.is_empty() {
+            return from_choice;
+        }
+    }
+    extract_i64_array(root.pointer("/sglext/input_ids"))
+}
+
 fn parse_non_stream_response(body: &Value) -> Result<CompletionResponse> {
+    let choice_opt = body.pointer("/choices/0");
     let mut out = CompletionResponse {
         id: body.get("id").and_then(|x| x.as_str()).map(str::to_string),
-        prompt_token_ids: extract_i64_array(body.get("prompt_token_ids")),
+        prompt_token_ids: extract_prompt_token_ids(body, choice_opt),
         ..Default::default()
     };
     if let Some(u) = body.get("usage") {
         out.usage = parse_usage(u);
     }
-    if let Some(choice) = body.pointer("/choices/0") {
+    if let Some(choice) = choice_opt {
         out.finish_reason = choice
             .get("finish_reason")
             .and_then(|x| x.as_str())
             .map(str::to_string);
-        let choice_tids = extract_i64_array(choice.get("token_ids"));
-        if !choice_tids.is_empty() {
-            out.response_token_ids = choice_tids;
+        let auth_tids = extract_i64_array(choice.get("response_token_ids"));
+        if !auth_tids.is_empty() {
+            out.response_token_ids = auth_tids;
+        } else {
+            let choice_tids = extract_i64_array(choice.get("token_ids"));
+            if !choice_tids.is_empty() {
+                out.response_token_ids = choice_tids;
+            }
         }
         let mut lp_tids = Vec::new();
         extract_logprobs(choice, &mut out.response_logprobs, &mut lp_tids);
@@ -387,13 +407,112 @@ struct StreamToolAccum {
     args: String,
 }
 
-async fn parse_sse_stream(resp: reqwest::Response) -> Result<CompletionResponse> {
-    let mut out = CompletionResponse::default();
-    let mut content_buf = String::new();
-    let mut reasoning_buf = String::new();
-    let mut tc_map: BTreeMap<usize, StreamToolAccum> = BTreeMap::new();
-    let mut lp_tids: Vec<i64> = Vec::new();
+#[derive(Default)]
+struct SseAccum {
+    out: CompletionResponse,
+    content_buf: String,
+    reasoning_buf: String,
+    tc_map: BTreeMap<usize, StreamToolAccum>,
+    lp_tids: Vec<i64>,
+    auth_response_tids: Vec<i64>,
+}
 
+impl SseAccum {
+    fn feed_event(&mut self, v: &Value) {
+        if self.out.id.is_none() {
+            self.out.id = v.get("id").and_then(|x| x.as_str()).map(str::to_string);
+        }
+        let choice_opt = v.pointer("/choices/0");
+        if self.out.prompt_token_ids.is_empty() {
+            let pids = extract_prompt_token_ids(v, choice_opt);
+            if !pids.is_empty() {
+                self.out.prompt_token_ids = pids;
+            }
+        }
+        if let Some(u) = v.get("usage")
+            && !u.is_null()
+        {
+            self.out.usage = parse_usage(u);
+        }
+        if let Some(choice) = choice_opt {
+            if let Some(fr) = choice.get("finish_reason").and_then(|x| x.as_str()) {
+                self.out.finish_reason = Some(fr.to_string());
+            }
+            let auth_tids = extract_i64_array(choice.get("response_token_ids"));
+            if !auth_tids.is_empty() {
+                self.auth_response_tids = auth_tids;
+            }
+            let tids = extract_i64_array(choice.get("token_ids"));
+            if !tids.is_empty() {
+                self.out.response_token_ids.extend(tids);
+            }
+            extract_logprobs(choice, &mut self.out.response_logprobs, &mut self.lp_tids);
+
+            if let Some(delta) = choice.get("delta") {
+                if let Some(c) = delta.get("content").and_then(|x| x.as_str()) {
+                    self.content_buf.push_str(c);
+                }
+                if let Some(rc) = delta
+                    .get("reasoning_content")
+                    .or_else(|| delta.get("reasoning"))
+                    .and_then(|x| x.as_str())
+                {
+                    self.reasoning_buf.push_str(rc);
+                }
+                if let Some(tcs) = delta.get("tool_calls").and_then(|x| x.as_array()) {
+                    for tc in tcs {
+                        let idx = tc.get("index").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+                        let acc = self.tc_map.entry(idx).or_default();
+                        if let Some(id) = tc.get("id").and_then(|x| x.as_str())
+                            && !id.is_empty()
+                        {
+                            acc.id = id.to_string();
+                        }
+                        if let Some(nm) = tc.pointer("/function/name").and_then(|x| x.as_str()) {
+                            acc.name.push_str(nm);
+                        }
+                        if let Some(ar) = tc.pointer("/function/arguments").and_then(|x| x.as_str())
+                        {
+                            acc.args.push_str(ar);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn finish(mut self) -> CompletionResponse {
+        if !self.content_buf.is_empty() {
+            self.out.content = Some(self.content_buf);
+        }
+        if !self.reasoning_buf.is_empty() {
+            self.out.reasoning_content = Some(self.reasoning_buf);
+        }
+        if !self.auth_response_tids.is_empty() {
+            self.out.response_token_ids = self.auth_response_tids;
+        } else if self.out.response_token_ids.is_empty() && !self.lp_tids.is_empty() {
+            self.out.response_token_ids = self.lp_tids;
+        }
+        for (_, acc) in self.tc_map {
+            let id = if acc.id.is_empty() {
+                format!("call_{}", uuid::Uuid::new_v4().simple())
+            } else {
+                acc.id
+            };
+            let arguments = serde_json::from_str(&acc.args)
+                .unwrap_or_else(|_| Value::String(acc.args.clone()));
+            self.out.tool_calls.push(ToolCall {
+                id,
+                name: acc.name,
+                arguments,
+            });
+        }
+        self.out
+    }
+}
+
+async fn parse_sse_stream(resp: reqwest::Response) -> Result<CompletionResponse> {
+    let mut accum = SseAccum::default();
     let mut byte_stream = resp.bytes_stream();
     let mut line_buf = String::new();
 
@@ -413,85 +532,58 @@ async fn parse_sse_stream(resp: reqwest::Response) -> Result<CompletionResponse>
             let Ok(v) = serde_json::from_str::<Value>(data) else {
                 continue;
             };
-            if out.id.is_none() {
-                out.id = v.get("id").and_then(|x| x.as_str()).map(str::to_string);
-            }
-            if out.prompt_token_ids.is_empty() {
-                let pids = extract_i64_array(v.get("prompt_token_ids"));
-                if !pids.is_empty() {
-                    out.prompt_token_ids = pids;
-                }
-            }
-            if let Some(u) = v.get("usage")
-                && !u.is_null() {
-                    out.usage = parse_usage(u);
-                }
-            if let Some(choice) = v.pointer("/choices/0") {
-                if let Some(fr) = choice.get("finish_reason").and_then(|x| x.as_str()) {
-                    out.finish_reason = Some(fr.to_string());
-                }
-                let tids = extract_i64_array(choice.get("token_ids"));
-                if !tids.is_empty() {
-                    out.response_token_ids.extend(tids);
-                }
-                extract_logprobs(choice, &mut out.response_logprobs, &mut lp_tids);
-
-                if let Some(delta) = choice.get("delta") {
-                    if let Some(c) = delta.get("content").and_then(|x| x.as_str()) {
-                        content_buf.push_str(c);
-                    }
-                    if let Some(rc) = delta
-                        .get("reasoning_content")
-                        .or_else(|| delta.get("reasoning"))
-                        .and_then(|x| x.as_str())
-                    {
-                        reasoning_buf.push_str(rc);
-                    }
-                    if let Some(tcs) = delta.get("tool_calls").and_then(|x| x.as_array()) {
-                        for tc in tcs {
-                            let idx = tc.get("index").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
-                            let acc = tc_map.entry(idx).or_default();
-                            if let Some(id) = tc.get("id").and_then(|x| x.as_str())
-                                && !id.is_empty() {
-                                    acc.id = id.to_string();
-                                }
-                            if let Some(nm) = tc.pointer("/function/name").and_then(|x| x.as_str()) {
-                                acc.name.push_str(nm);
-                            }
-                            if let Some(ar) =
-                                tc.pointer("/function/arguments").and_then(|x| x.as_str())
-                            {
-                                acc.args.push_str(ar);
-                            }
-                        }
-                    }
-                }
-            }
+            accum.feed_event(&v);
         }
     }
 
-    if !content_buf.is_empty() {
-        out.content = Some(content_buf);
+    Ok(accum.finish())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sse_accum_extracts_sglang_ferrite_choice_prompt_and_response_token_ids() {
+        let mut acc = SseAccum::default();
+        acc.feed_event(&json!({
+            "id": "chatcmpl-1",
+            "choices": [{
+                "index": 0,
+                "delta": {"role": "assistant", "reasoning_content": "Think"},
+                "logprobs": {"content": [{"token": "Think", "logprob": -0.5, "token_id": 671}]},
+                "prompt_token_ids": [0, 10, 20],
+                "token_ids": [671]
+            }]
+        }));
+        acc.feed_event(&json!({
+            "id": "chatcmpl-1",
+            "choices": [{
+                "index": 0,
+                "delta": {"content": "OK"},
+                "logprobs": {"content": [
+                    {"token": "OK", "logprob": -0.01, "token_id": 11932},
+                    {"token": "<eos>", "logprob": 0.0, "token_id": 1}
+                ]},
+                "token_ids": [11932, 1]
+            }]
+        }));
+        acc.feed_event(&json!({
+            "id": "chatcmpl-1",
+            "choices": [{
+                "index": 0,
+                "delta": {},
+                "finish_reason": "stop",
+                "response_token_ids": [671, 11932, 1]
+            }],
+            "sglext": {"input_ids": [0, 10, 20], "output_ids": [1]}
+        }));
+        let out = acc.finish();
+        assert_eq!(out.prompt_token_ids, vec![0, 10, 20]);
+        assert_eq!(out.response_token_ids, vec![671, 11932, 1]);
+        assert_eq!(out.response_logprobs, vec![-0.5, -0.01, 0.0]);
+        assert_eq!(out.reasoning_content.as_deref(), Some("Think"));
+        assert_eq!(out.content.as_deref(), Some("OK"));
+        assert_eq!(out.finish_reason.as_deref(), Some("stop"));
     }
-    if !reasoning_buf.is_empty() {
-        out.reasoning_content = Some(reasoning_buf);
-    }
-    if out.response_token_ids.is_empty() && !lp_tids.is_empty() {
-        out.response_token_ids = lp_tids;
-    }
-    for (_, acc) in tc_map {
-        let id = if acc.id.is_empty() {
-            format!("call_{}", uuid::Uuid::new_v4().simple())
-        } else {
-            acc.id
-        };
-        let arguments = serde_json::from_str(&acc.args)
-            .unwrap_or_else(|_| Value::String(acc.args.clone()));
-        out.tool_calls.push(ToolCall {
-            id,
-            name: acc.name,
-            arguments,
-        });
-    }
-    Ok(out)
 }
