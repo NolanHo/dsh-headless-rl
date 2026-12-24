@@ -1,0 +1,130 @@
+//! Static trait-based plugin seam replacing Cordis dynamic graph for ultra-low-overhead RL rollouts.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use anyhow::Result;
+use async_trait::async_trait;
+use rl_llm::LlmClient;
+use rl_protocol::{ChatMessage, TokenUsage, ToolCall, ToolDefinition, ToolResult};
+use rl_sandbox::ExecutionBackend;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// Runtime context shared with tools and plugins during a rollout.
+#[derive(Clone)]
+pub struct ToolContext {
+    pub session_id: String,
+    pub cwd: PathBuf,
+    pub scratch_dir: PathBuf,
+    pub step: u32,
+    pub delegation_depth: u32,
+    pub max_delegation_depth: u32,
+    pub backend: Arc<dyn ExecutionBackend>,
+    pub llm: Arc<dyn LlmClient>,
+    pub model: String,
+    pub env: HashMap<String, String>,
+}
+
+/// Model-facing tool trait (stateless or internally synchronized).
+#[async_trait]
+pub trait Tool: Send + Sync {
+    fn definition(&self) -> ToolDefinition;
+    async fn execute(&self, ctx: &ToolContext, args: Value) -> Result<ToolResult>;
+}
+
+/// Ordered system-prompt section contributed by a plugin.
+pub trait PromptSection: Send + Sync {
+    fn id(&self) -> &str;
+    fn order(&self) -> i32 {
+        100
+    }
+    fn render(&self, ctx: &ToolContext) -> Option<String>;
+}
+
+/// Decision returned by a `PreToolHook` (e.g. `admission` / `shell_policy`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum PreToolDecision {
+    Allow,
+    ModifyArgs(Value),
+    Deny { reason: String },
+}
+
+/// Decision returned by a `PreStepHook` (e.g. `thrash_guard`, `compaction`, `goal`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum PreStepDecision {
+    Continue,
+    InjectUserMessage(String),
+    Stop { reason: String, stop_kind: rl_protocol::RolloutStopReason },
+}
+
+/// Decision returned by a `TurnGuard` when the assistant produces a turn with no tool calls.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TurnGuardDecision {
+    AllowFinish,
+    ContinueWithMessage(String),
+}
+
+/// Hook invoked before each LLM step (can compact/prune messages, inject nudges, or early-stop).
+#[async_trait]
+pub trait PreStepHook: Send + Sync {
+    fn id(&self) -> &str;
+    async fn before_step(
+        &self,
+        ctx: &ToolContext,
+        messages: &mut Vec<ChatMessage>,
+        usage: &TokenUsage,
+    ) -> Result<PreStepDecision>;
+}
+
+/// Hook invoked before each tool execution (admission / shell policy / deadline exemption).
+#[async_trait]
+pub trait PreToolHook: Send + Sync {
+    fn id(&self) -> &str;
+    async fn before_tool(&self, ctx: &ToolContext, call: &ToolCall) -> Result<PreToolDecision>;
+}
+
+/// Hook invoked after each tool execution (spill-to-file, micro-compact, thrash tracking).
+#[async_trait]
+pub trait PostToolHook: Send + Sync {
+    fn id(&self) -> &str;
+    async fn after_tool(
+        &self,
+        ctx: &ToolContext,
+        call: &ToolCall,
+        result: &mut ToolResult,
+    ) -> Result<()>;
+}
+
+/// Hook invoked when the assistant attempts to finish a turn with no tool calls.
+#[async_trait]
+pub trait TurnGuard: Send + Sync {
+    fn id(&self) -> &str;
+    async fn on_turn_end(
+        &self,
+        ctx: &ToolContext,
+        messages: &[ChatMessage],
+        final_text: Option<&str>,
+    ) -> Result<TurnGuardDecision>;
+}
+
+/// Rollout hard budgets for deterministic RL episode termination.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RolloutBudget {
+    pub max_steps: u32,
+    pub max_total_tokens: u64,
+    pub max_wall_ms: u64,
+    pub max_parallel_tool_calls: usize,
+}
+
+impl Default for RolloutBudget {
+    fn default() -> Self {
+        Self {
+            max_steps: 64,
+            max_total_tokens: 1_000_000,
+            max_wall_ms: 600_000,
+            max_parallel_tool_calls: 16,
+        }
+    }
+}

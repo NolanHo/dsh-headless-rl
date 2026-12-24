@@ -1,0 +1,115 @@
+//! Tier A core RL harness plugins:
+//! - [`admission`]: shell command safety & sleep/loop admission guardrails
+//! - [`thrash_guard`]: repetitive-call & consecutive-error loop breaker
+//! - [`spill_compact`]: large tool-output spill-to-file & sliding-window micro-compaction
+//! - [`compaction`]: LLM-driven context compaction with deterministic fallback
+//! - [`code_structure`]: native Rust `tree-sitter` AST outline & symbol tool
+//! - [`subagent`]: lightweight in-process async subagent delegation & turn guard
+
+pub mod admission;
+pub mod code_structure;
+pub mod compaction;
+pub mod spill_compact;
+pub mod subagent;
+pub mod thrash_guard;
+
+use std::sync::Arc;
+
+use rl_core::{PluginRegistry, RegistryHandle};
+use serde::{Deserialize, Serialize};
+
+pub use admission::{AdmissionConfig, AdmissionPlugin};
+pub use code_structure::{CodeStructureTool, CodeSymbol};
+pub use compaction::{CompactionConfig, CompactionPlugin, TodoProvider};
+pub use spill_compact::{
+    MicroCompactConfig, MicroCompactPlugin, SpillPolicyConfig, SpillPolicyPlugin,
+};
+pub use subagent::{
+    ListAgentsTool, SubagentConfig, SubagentManager, SubagentOutput, SubagentStatus, SubagentTool,
+    SubagentTurnGuard, WaitAgentTool,
+};
+pub use thrash_guard::{ThrashGuardConfig, ThrashGuardPlugin};
+
+/// Combined configuration for all Tier A plugins.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TierAConfig {
+    pub enable_admission: bool,
+    pub admission: AdmissionConfig,
+    pub enable_thrash_guard: bool,
+    pub thrash_guard: ThrashGuardConfig,
+    pub enable_spill_policy: bool,
+    pub spill_policy: SpillPolicyConfig,
+    pub enable_micro_compact: bool,
+    pub micro_compact: MicroCompactConfig,
+    pub enable_compaction: bool,
+    pub compaction: CompactionConfig,
+    pub enable_code_structure: bool,
+    pub enable_subagent: bool,
+    pub subagent: SubagentConfig,
+}
+
+impl Default for TierAConfig {
+    fn default() -> Self {
+        Self {
+            enable_admission: true,
+            admission: AdmissionConfig::default(),
+            enable_thrash_guard: true,
+            thrash_guard: ThrashGuardConfig::default(),
+            enable_spill_policy: true,
+            spill_policy: SpillPolicyConfig::default(),
+            enable_micro_compact: true,
+            micro_compact: MicroCompactConfig::default(),
+            enable_compaction: true,
+            compaction: CompactionConfig::default(),
+            enable_code_structure: true,
+            enable_subagent: true,
+            subagent: SubagentConfig::default(),
+        }
+    }
+}
+
+/// Register all enabled Tier A plugins onto `registry`.
+pub fn register_tier_a(
+    registry: &mut PluginRegistry,
+    registry_handle: RegistryHandle,
+    cfg: TierAConfig,
+    todo_provider: Option<Arc<dyn Fn() -> Vec<String> + Send + Sync>>,
+) {
+    if cfg.enable_admission {
+        registry.register_pre_tool(Arc::new(AdmissionPlugin::new(cfg.admission)));
+    }
+
+    if cfg.enable_thrash_guard {
+        let guard = Arc::new(ThrashGuardPlugin::new(cfg.thrash_guard));
+        registry.register_post_tool(guard.clone());
+        registry.register_pre_step(guard);
+    }
+
+    if cfg.enable_spill_policy {
+        registry.register_post_tool(Arc::new(SpillPolicyPlugin::new(cfg.spill_policy)));
+    }
+
+    if cfg.enable_micro_compact {
+        registry.register_pre_step(Arc::new(MicroCompactPlugin::new(cfg.micro_compact)));
+    }
+
+    if cfg.enable_compaction {
+        registry.register_pre_step(Arc::new(CompactionPlugin::new(
+            cfg.compaction,
+            todo_provider,
+        )));
+    }
+
+    if cfg.enable_code_structure {
+        registry.register_tool(Arc::new(CodeStructureTool::new()));
+    }
+
+    if cfg.enable_subagent {
+        let manager = Arc::new(SubagentManager::new(registry_handle, cfg.subagent));
+        registry.register_tool(Arc::new(SubagentTool::new(manager.clone())));
+        registry.register_tool(Arc::new(WaitAgentTool::new(manager.clone())));
+        registry.register_tool(Arc::new(ListAgentsTool::new(manager.clone())));
+        registry.register_turn_guard(Arc::new(SubagentTurnGuard::new(manager)));
+    }
+}

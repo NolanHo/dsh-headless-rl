@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    name: Rust test & clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Run workspace unit & integration tests
+        run: cargo test --workspace
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Build release binary
+        run: cargo build --release --bin dsh-rl
+
+  python-bridge:
+    name: Python Verl/Mint bridge tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: Swatinem/rust-cache@v2
+      - name: Build dsh-rl binary
+        run: cargo build --bin dsh-rl
+      - name: Run Python bridge tests
+        env:
+          DSH_RL_BIN: ${{ github.workspace }}/target/debug/dsh-rl
+          PYTHONPATH: ${{ github.workspace }}/python/dsh_headless_rl/src
+        run: python3 -m unittest discover -s python/dsh_headless_rl/tests -v

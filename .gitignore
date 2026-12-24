@@ -1,0 +1,12 @@
+/target
+**/*.rs.bk
+.env
+.env.*
+*.local
+*.log
+*.jsonl
+*.jsonl.zstd
+.DS_Store
+__pycache__/
+*.pyc
+.pytest_cache/

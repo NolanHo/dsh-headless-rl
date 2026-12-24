@@ -1,0 +1,159 @@
+# dsh-headless-rl
+
+**An ultra-lightweight, pure-Rust headless [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness) runtime built for high-concurrency Agentic RL (GRPO / PPO / Verl / Mint / SGLang / vLLM).**
+
+> [中文文档 (README_ZH.md)](./README_ZH.md)
+
+---
+
+## Why `dsh-headless-rl`?
+
+Standard Node.js / Cordis agent harnesses carry a heavy V8 + module-graph baseline (~500–2,000 MiB RSS per process) that quickly bottlenecks 64–512× concurrent RL rollout workers. `dsh-headless-rl` re-implements the headless DSH `AgentLoop`, DSH **Session Format v4** persistence, built-in workspace tools, and **all Tier A + Tier B production plugins** in native Rust using static trait dispatch — while preserving **zero train-inference mismatch** via direct token-ID & logprob passthrough.
+
+### Measured Benchmarks (Release Binary, Linux x86_64)
+
+| Metric | Node.js DSH (`0.4.0-alpha.1`) | `dsh-headless-rl` (`dsh-rl`) |
+| --- | --- | --- |
+| Distribution | Node.js + `node_modules` | **18 MiB** single static-linked binary |
+| Idle Daemon RSS | ~638 MiB (optimized) – 2,075 MiB | **5.39 MiB** |
+| 32 Concurrent Multi-Turn Rollouts Peak RSS | Multi-GB across worker pool | **52.72 MiB total** (**1.65 MiB / rollout**) |
+| Cold CLI Startup | ~800–1,500 ms | **24.9 ms** min / **32.1 ms** median |
+| Session Replay Compatibility | Native DSH v4 | **100% DSH v4** (`session.v4.jsonl.zstd`, multi-frame checksummed Zstd) |
+
+---
+
+## Key Capabilities
+
+### 1. Zero Train-Inference Mismatch (vLLM / SGLang + Verl / Mint)
+- Sends `return_token_ids: true`, `logprobs: true`, and optional `prompt_token_ids` to OpenAI-compatible serving engines (`vLLM`, `SGLang`, `Ferrite`, `DeepSeek API`).
+- Captures per-step `StepTokenTrace` (`prompt_token_ids`, `response_token_ids`, `response_logprobs`, `finish_reason`) in `ignorable: true` `plugin:rl/tokens` session events.
+- Deterministically stitches multi-turn episodes into flat `(token_ids, logprobs, loss_mask)` arrays **without retokenization drift**: `loss_mask[i] == 1` on assistant tokens, `loss_mask[i] == 0` on system/user/tool observation deltas.
+
+### 2. Deterministic Seq-Level Trajectory Forking (GRPO / Tree Search)
+- Fork `K` parallel rollout branches from **any** `seq` in an existing `session.v4.jsonl(.zstd)` log via `dsh-rl fork` or `AsyncDshRlClient.fork(...)`.
+- Preserves exact DSH v4 lineage metadata (`parentSession`, `isSeeded`, `inheritedEventCount`) so every RL branch can be opened and inspected directly in `dsh-web`.
+
+### 3. Complete Built-in Tools & Native Rust Tier A + Tier B Plugins
+
+| Layer | Modules |
+| --- | --- |
+| **Built-in Tools (`rl-tools`)** | `bash` (foreground + managed background jobs), `job_output`, `job_list`, `job_kill`, `fs_read`, `fs_write`, `fs_edit`, `apply_patch` (multi-file unified diff), `glob` (`ignore` + `globset`), `grep` (`grep-regex` + `grep-searcher`), `todo` |
+| **Tier A Plugins (`rl-plugins::tier_a`)** | `admission` (shell policy blocking long/infinite sleeps, polling loops, fork bombs, destructive root ops), `thrash_guard` (repetitive-call & error-loop breaker with nudge → `LoopDetected` stop), `spill_policy` + `micro_compact` (oversized tool spill-to-file + KV-cache-safe sliding-window stubbing), `compaction` (LLM context compaction preserving active todos & touched files with deterministic fallback), `code_structure` (native `tree-sitter` AST outline & symbol search for Rust, Python, TypeScript/TSX, JavaScript, Go, C, C++), `subagent` (in-process async child agents `subagent`/`wait_agent`/`list_agents` + `SubagentTurnGuard` + max delegation depth) |
+| **Tier B Plugins (`rl-plugins::tier_b`)** | `ptc` (`run_code` persistent Python REPL exposing `call_tool(name, args)` to Rust tools with **deadline exemption** pausing timeout while host tools run), `skills` (`SKILL.md` frontmatter scanner + `<available_skills>` prompt catalog + `skill` loader), `mcp` (async JSON-RPC 2.0 Stdio & Streamable-HTTP client with `Mcp-Session-Id` + SSE support), `goal` (`goal` tool + `<active_goal>` prompt + `GoalTurnGuard` multi-round driver) |
+| **Execution Backends (`rl-sandbox`)** | `local` (POSIX bounded capture & hard timeout kill), `docker:<container>`, `exec-agent:<uds-path>` (`dsh-exec-agent` NDJSON-over-Unix-socket sidecar) |
+
+---
+
+## Workspace Architecture
+
+```text
+crates/
+├── rl-protocol/   # DSH Session v4 header/events, multi-frame checksummed Zstd, Verl trajectory stitching
+├── rl-sandbox/    # ExecutionBackend trait: LocalBackend, DockerBackend, ExecAgentBackend (UDS)
+├── rl-llm/        # Async OpenAI/vLLM/SGLang SSE & non-stream client with reasoning + token_ids/logprobs
+├── rl-core/       # Static trait plugin registry, AgentRunner loop, deterministic seq-level fork
+├── rl-tools/      # 11 native Rust workspace tools (bash/jobs, fs/patch, glob/grep, todo)
+├── rl-plugins/    # All 6 Tier A + 4 Tier B native Rust plugins
+└── rl-cli/        # `dsh-rl` binary: run, batch, fork, serve-rpc, inspect, export-verl
+
+python/
+└── dsh_headless_rl/  # Zero-dependency sync/async NDJSON RPC client & Verl/GRPO adapter
+```
+
+---
+
+## Quick Start
+
+### 1. Build `dsh-rl`
+
+```bash
+cargo build --release --bin dsh-rl
+./target/release/dsh-rl --help
+```
+
+### 2. Run a Single Headless Rollout (vLLM / SGLang / OpenAI-Compatible Endpoint)
+
+```bash
+export DSH_RL_BASE_URL="http://127.0.0.1:8000"   # your vLLM / SGLang / Ferrite OpenAI endpoint
+export DSH_RL_API_KEY="your-api-key"
+export DSH_RL_MODEL="your-model-name"
+
+./target/release/dsh-rl run \
+  --cwd /path/to/repo \
+  --prompt "Find and fix the failing unit test, then verify with cargo test." \
+  --session-log ./rollouts/ep0.v4.jsonl.zstd \
+  --verl-out ./rollouts/ep0.verl.json
+```
+
+### 3. Batch Rollouts & Deterministic GRPO Forking
+
+```bash
+# Run 32 concurrent rollouts from prompts.jsonl
+./target/release/dsh-rl batch \
+  --input prompts.jsonl \
+  --output trajectories.jsonl \
+  --session-dir ./rollouts \
+  --concurrency 32 \
+  --temperature 0.7
+
+# Fork 8 parallel GRPO branches from seq 12 of an existing DSH v4 session log
+./target/release/dsh-rl fork \
+  --parent ./rollouts/ep0.v4.jsonl.zstd \
+  --at-seq 12 \
+  --branches 8 \
+  --output forked_branches.jsonl \
+  --temperature 0.8
+
+# Inspect or convert any DSH v4 session log to Verl JSON
+./target/release/dsh-rl inspect ./rollouts/ep0.v4.jsonl.zstd
+./target/release/dsh-rl export-verl ./rollouts/ep0.v4.jsonl.zstd
+```
+
+### 4. Drive Hundreds of Concurrent Rollouts from Python (Verl / Mint / Ray)
+
+One `dsh-rl serve-rpc` daemon (~5.4 MiB idle) multiplexes all concurrent rollouts over NDJSON stdin/stdout (or `--socket /tmp/dsh-rl.sock`):
+
+```python
+import asyncio
+from dsh_headless_rl import AsyncDshRlClient, VerlRolloutAdapter
+
+async def main():
+    async with AsyncDshRlClient(
+        binary="./target/release/dsh-rl",
+        base_url="http://127.0.0.1:8000",
+        api_key="your-api-key",
+        model="your-model-name",
+        max_concurrent=64,
+    ) as client:
+        adapter = VerlRolloutAdapter(client)
+        samples = await adapter.run_grpo_group(
+            prompts=["Fix bug A", "Fix bug B"],
+            n_samples=8,
+            cwd="/path/to/repo",
+            reward_fn=lambda r: 1.0 if r.stop_reason == "completed" else 0.0,
+        )
+        # Each sample contains exact aligned:
+        # input_ids, attention_mask, loss_mask, rollout_log_probs, reward, messages
+        print(f"Collected {len(samples)} trajectories")
+
+asyncio.run(main())
+```
+
+---
+
+## Testing
+
+```bash
+# Rust workspace unit & integration tests + strict clippy
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+
+# Python Verl/Mint/GRPO E2E tests (runs offline against an in-process mock vLLM SSE server)
+DSH_RL_BIN=./target/release/dsh-rl \
+PYTHONPATH=./python/dsh_headless_rl/src \
+python3 -m unittest discover -s python/dsh_headless_rl/tests -v
+```
+
+## License
+
+Apache-2.0 — see [LICENSE](./LICENSE).

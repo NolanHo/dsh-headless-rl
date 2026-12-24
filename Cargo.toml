@@ -1,0 +1,64 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/rl-protocol",
+    "crates/rl-sandbox",
+    "crates/rl-llm",
+    "crates/rl-core",
+    "crates/rl-tools",
+    "crates/rl-plugins",
+    "crates/rl-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/NolanHo/dsh-headless-rl"
+homepage = "https://github.com/NolanHo/dsh-headless-rl"
+authors = ["NolanHo"]
+
+[workspace.dependencies]
+anyhow = "1.0"
+async-trait = "0.1"
+bytes = "1.9"
+clap = { version = "4.5", features = ["derive", "env"] }
+futures-util = "0.3"
+globset = "0.4"
+grep-matcher = "0.1"
+grep-regex = "0.1"
+grep-searcher = "0.1"
+ignore = "0.4"
+regex = "1.11"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+thiserror = "2.0"
+tokio = { version = "1.43", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+tree-sitter = "0.24"
+tree-sitter-c = "0.23"
+tree-sitter-cpp = "0.23"
+tree-sitter-go = "0.23"
+tree-sitter-javascript = "0.23"
+tree-sitter-python = "0.23"
+tree-sitter-rust = "0.23"
+tree-sitter-typescript = "0.23"
+uuid = { version = "1.12", features = ["v4"] }
+zstd = "0.13"
+tempfile = "3.15"
+
+rl-protocol = { path = "crates/rl-protocol" }
+rl-sandbox = { path = "crates/rl-sandbox" }
+rl-llm = { path = "crates/rl-llm" }
+rl-core = { path = "crates/rl-core" }
+rl-tools = { path = "crates/rl-tools" }
+rl-plugins = { path = "crates/rl-plugins" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+opt-level = 3

@@ -1,0 +1,140 @@
+# dsh-headless-rl
+
+**面向高并发 Agentic RL（GRPO / PPO / Verl / Mint / SGLang / vLLM）的超轻量纯 Rust 无头 DeepSeek Harness 运行时。**
+
+> [English Documentation (README.md)](./README.md)
+
+---
+
+## 为什么做 `dsh-headless-rl`？
+
+Node.js / Cordis 版本的 Agent Harness 单个进程即携带约 500–2,000 MiB 的 V8 与模块图底噪，在 64–512 路并发 RL Rollout 时内存与启动开销会迅速成为瓶颈。`dsh-headless-rl` 使用静态 Trait 分发在纯 Rust 中重写了无头 `AgentLoop`、DSH **Session Format v4** 持久化、全部内置工作区工具以及 **全部 Tier A + Tier B 核心插件**，并通过直通 `token_ids` 与 `logprobs` 实现**零训推不一致**。
+
+### 实测性能基准（Release 二进制，Linux x86_64）
+
+| 指标 | Node.js DSH (`0.4.0-alpha.1`) | `dsh-headless-rl` (`dsh-rl`) |
+| --- | --- | --- |
+| 分发形态 | Node.js + `node_modules` | **18 MiB** 单文件二进制 |
+| 常驻守护进程空载 RSS | ~638 MiB（优化后）– 2,075 MiB | **5.39 MiB** |
+| 32 路并发多轮 Rollout 峰值 RSS | 多进程数 GB | **总计 52.72 MiB**（**1.65 MiB / 路**） |
+| CLI 冷启动耗时 | ~800–1,500 ms | **24.9 ms**（最小）/ **32.1 ms**（中位数） |
+| 会话回放兼容性 | 原生 DSH v4 | **100% 兼容 DSH v4**（多帧校验 Zstd，可直接用 `dsh-web` 打开） |
+
+---
+
+## 核心特性
+
+### 1. 零训推不一致（vLLM / SGLang + Verl / Mint）
+- 原生向兼容 OpenAI 的推理后端（`vLLM`、`SGLang`、`Ferrite`、`DeepSeek API`）透传 `return_token_ids: true`、`logprobs: true` 与可选 `prompt_token_ids`。
+- 每一步捕获 `StepTokenTrace`（`prompt_token_ids`、`response_token_ids`、`response_logprobs`、`finish_reason`），并以 `ignorable: true` 写入 `plugin:rl/tokens` 事件，保证官方 DSH 读取器无损兼容。
+- 无需重新 tokenize 即可确定性拼接多轮 `(token_ids, logprobs, loss_mask)`：`loss_mask[i] == 1` 对应模型生成 token，`0` 对应系统/用户/工具观测增量 token。
+
+### 2. 确定性 Seq 级轨迹分叉（GRPO / 树搜索）
+- 通过 `dsh-rl fork` 或 `AsyncDshRlClient.fork(...)`，从任意已有 `session.v4.jsonl(.zstd)` 的指定 `seq` 瞬间分叉出 `K` 条并行轨迹。
+- 完整保留 DSH v4 血缘字段（`parentSession`、`isSeeded`、`inheritedEventCount`），便于在 `dsh-web` 中可视化对比不同 RL 分支。
+
+### 3. 完整内置工具与原生 Rust Tier A + Tier B 插件矩阵
+
+- **内置工具（`rl-tools`）**：`bash`（前台 + 后台任务管理）、`job_output`、`job_list`、`job_kill`、`fs_read`、`fs_write`、`fs_edit`、`apply_patch`（多文件 Unified Diff）、`glob`、`grep`（gitignore 感知 + 二进制安全）、`todo`。
+- **Tier A 核心插件（`rl-plugins::tier_a`）**：
+  - `admission`：Shell 安全准入策略（拦截超长/无限 `sleep`、死循环轮询、Fork 炸弹、高危根路径破坏及自定义正则）。
+  - `thrash_guard`：重复工具调用与连续报错死循环熔断（首次注入纠偏提示，持续空转触发 `LoopDetected` 提前止损）。
+  - `spill_policy` + `micro_compact`：超大工具输出自动溢写至临时文件并保留头尾预览；滑动窗口轻量压缩旧工具输出且保护近期 KV-Cache。
+  - `compaction`：LLM 驱动的长上下文摘要压缩，保留活跃 `todo` 与修改文件清单，并在压力失败后自动退化为确定性裁剪。
+  - `code_structure`：原生 Rust `tree-sitter` 7 语言 AST 大纲与符号检索（Rust / Python / TypeScript / TSX / JavaScript / Go / C / C++）。
+  - `subagent`：进程内超轻量异步子代理（`subagent` / `wait_agent` / `list_agents` + `SubagentTurnGuard` 防止父轮次过早结束 + 递归深度限制）。
+- **Tier B 进阶插件（`rl-plugins::tier_b`）**：
+  - `ptc`（`run_code`）：会话级常驻 Python REPL，支持在 Python 中通过 `call_tool(name, args)` 回调任意 Rust 工具，并内置**工具调用期间免超时计时（Deadline Exemption）**。
+  - `skills`：递归扫描 `SKILL.md` Frontmatter，注入 `<available_skills>` 目录并通过 `skill` 工具按需加载正文。
+  - `mcp`：异步 MCP（JSON-RPC 2.0）客户端，同时支持 **Stdio** 与 **Streamable-HTTP**（自动维护 `Mcp-Session-Id` 并兼容 SSE 帧）。
+  - `goal`：无头版 `dsh-better-goal` 多轮目标驱动状态机（`goal` 工具 + `<active_goal>` 提示注入 + `GoalTurnGuard` 自动续推直至完成或达上限）。
+- **可插拔执行后端（`rl-sandbox`）**：`local`、`docker:<container>`、`exec-agent:<uds-path>`（兼容 `dsh-exec-agent` UDS 协议）。
+
+---
+
+## 快速上手
+
+### 1. 编译发布版
+
+```bash
+cargo build --release --bin dsh-rl
+```
+
+### 2. 单条 Rollout（对接 vLLM / SGLang / Ferrite OpenAI 接口）
+
+```bash
+export DSH_RL_BASE_URL="http://127.0.0.1:8000"
+export DSH_RL_API_KEY="your-api-key"
+export DSH_RL_MODEL="your-model-name"
+
+./target/release/dsh-rl run \
+  --cwd /path/to/repo \
+  --prompt "定位并修复失败的单元测试，并用 cargo test 验证。" \
+  --session-log ./rollouts/ep0.v4.jsonl.zstd \
+  --verl-out ./rollouts/ep0.verl.json
+```
+
+### 3. 批量并发与 GRPO 分叉
+
+```bash
+# 单进程 32 路并发执行 prompts.jsonl
+./target/release/dsh-rl batch \
+  --input prompts.jsonl \
+  --output trajectories.jsonl \
+  --session-dir ./rollouts \
+  --concurrency 32 \
+  --temperature 0.7
+
+# 从已有会话日志的 seq=12 确定性分叉 8 路 GRPO 分支
+./target/release/dsh-rl fork \
+  --parent ./rollouts/ep0.v4.jsonl.zstd \
+  --at-seq 12 \
+  --branches 8 \
+  --output forked_branches.jsonl \
+  --temperature 0.8
+```
+
+### 4. Python（Verl / Mint / Ray）高并发桥接
+
+仅需一个常驻 `dsh-rl serve-rpc` 进程（空载 5.39 MiB）即可通过 NDJSON stdin/stdout 或 Unix Socket 多路复用数十至数百路并发 Rollout：
+
+```python
+import asyncio
+from dsh_headless_rl import AsyncDshRlClient, VerlRolloutAdapter
+
+async def main():
+    async with AsyncDshRlClient(
+        binary="./target/release/dsh-rl",
+        base_url="http://127.0.0.1:8000",
+        api_key="your-api-key",
+        model="your-model-name",
+        max_concurrent=64,
+    ) as client:
+        adapter = VerlRolloutAdapter(client)
+        samples = await adapter.run_grpo_group(
+            prompts=["修复模块 A 的边界问题", "修复模块 B 的并发问题"],
+            n_samples=8,
+            cwd="/path/to/repo",
+            reward_fn=lambda r: 1.0 if r.stop_reason == "completed" else 0.0,
+        )
+        print(f"已采集 {len(samples)} 条 Verl 轨迹")
+
+asyncio.run(main())
+```
+
+---
+
+## 运行测试
+
+```bash
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+
+DSH_RL_BIN=./target/release/dsh-rl \
+PYTHONPATH=./python/dsh_headless_rl/src \
+python3 -m unittest discover -s python/dsh_headless_rl/tests -v
+```
+
+## 开源协议
+
+Apache-2.0 — 详见 [LICENSE](./LICENSE)。

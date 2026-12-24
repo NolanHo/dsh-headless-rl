@@ -1,0 +1,247 @@
+"""End-to-end tests for Python Verl/Mint bridge against `dsh-rl serve-rpc` + mock vLLM SSE server."""
+
+from __future__ import annotations
+
+import asyncio
+import http.server
+import json
+import os
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+
+from dsh_headless_rl import (
+    AsyncDshRlClient,
+    DshRlClient,
+    RolloutRequest,
+    VerlRolloutAdapter,
+    to_verl_sample,
+)
+
+
+class _MockVllmHandler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+        return
+
+    def do_POST(self) -> None:  # noqa: N802
+        length = int(self.headers.get("Content-Length", "0"))
+        body = json.loads(self.rfile.read(length).decode("utf-8"))
+        messages = body.get("messages", [])
+        has_tool_result = any(m.get("role") == "tool" for m in messages)
+        stream = bool(body.get("stream", True))
+
+        if not has_tool_result:
+            # Step 1: request fs_write tool call with exact vLLM token_ids + logprobs
+            prompt_tids = [101, 102, 103, 104]
+            resp_tids = [201, 202, 203]
+            resp_lps = [-0.11, -0.22, -0.33]
+            tool_args = json.dumps({"path": "hello.txt", "content": "from-rl-tool\n"})
+            if stream:
+                self._send_sse(
+                    [
+                        {
+                            "id": "chatcmpl-step1",
+                            "prompt_token_ids": prompt_tids,
+                            "choices": [
+                                {
+                                    "index": 0,
+                                    "delta": {
+                                        "role": "assistant",
+                                        "reasoning_content": "Let me create hello.txt.",
+                                        "tool_calls": [
+                                            {
+                                                "index": 0,
+                                                "id": "call_write_1",
+                                                "type": "function",
+                                                "function": {
+                                                    "name": "fs_write",
+                                                    "arguments": tool_args,
+                                                },
+                                            }
+                                        ],
+                                    },
+                                    "token_ids": resp_tids,
+                                    "logprobs": {
+                                        "content": [
+                                            {"token_id": tid, "logprob": lp}
+                                            for tid, lp in zip(resp_tids, resp_lps)
+                                        ]
+                                    },
+                                    "finish_reason": "tool_calls",
+                                }
+                            ],
+                            "usage": {"prompt_tokens": 4, "completion_tokens": 3},
+                        }
+                    ]
+                )
+                return
+        else:
+            # Step 2: prefix extends turn 1 ([101..104, 201..203] + tool observation [301, 302])
+            prompt_tids = [101, 102, 103, 104, 201, 202, 203, 301, 302]
+            resp_tids = [401, 402]
+            resp_lps = [-0.05, -0.02]
+            if stream:
+                self._send_sse(
+                    [
+                        {
+                            "id": "chatcmpl-step2",
+                            "prompt_token_ids": prompt_tids,
+                            "choices": [
+                                {
+                                    "index": 0,
+                                    "delta": {
+                                        "role": "assistant",
+                                        "content": "Created hello.txt successfully.",
+                                    },
+                                    "token_ids": resp_tids,
+                                    "logprobs": {
+                                        "content": [
+                                            {"token_id": tid, "logprob": lp}
+                                            for tid, lp in zip(resp_tids, resp_lps)
+                                        ]
+                                    },
+                                    "finish_reason": "stop",
+                                }
+                            ],
+                            "usage": {"prompt_tokens": 9, "completion_tokens": 2},
+                        }
+                    ]
+                )
+                return
+
+        self.send_response(400)
+        self.end_headers()
+
+    def _send_sse(self, events: list[dict[str, object]]) -> None:
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        for ev in events:
+            line = f"data: {json.dumps(ev)}\n\n".encode("utf-8")
+            self.wfile.write(line)
+        self.wfile.write(b"data: [DONE]\n\n")
+        self.wfile.flush()
+
+
+class TestVerlBridge(unittest.TestCase):
+    server: http.server.ThreadingHTTPServer
+    thread: threading.Thread
+    base_url: str
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _MockVllmHandler)
+        port = cls.server.server_address[1]
+        cls.base_url = f"http://127.0.0.1:{port}"
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def _binary(self) -> str:
+        env = os.environ.get("DSH_RL_BIN")
+        if env:
+            return env
+        repo_root = Path(__file__).resolve().parents[3]
+        for profile in ("release", "debug"):
+            cand = repo_root / "target" / profile / "dsh-rl"
+            if cand.exists():
+                return str(cand)
+        self.skipTest("dsh-rl binary not built yet")
+        return ""
+
+    def test_sync_client_rollout_and_verl_stitching(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "episode.v4.jsonl.zstd"
+            with DshRlClient(
+                self._binary(),
+                base_url=self.base_url,
+                api_key="test-key",
+                model="mock-vllm",
+            ) as client:
+                health = client.health()
+                self.assertTrue(health.get("ok"))
+
+                res = client.run(
+                    RolloutRequest(
+                        prompt="Write hello.txt",
+                        cwd=tmp,
+                        session_log_path=str(log_path),
+                    )
+                )
+                self.assertEqual(res.stop_reason, "completed")
+                self.assertEqual(res.steps, 2)
+                self.assertEqual(res.tool_calls_count, 1)
+                self.assertEqual(res.final_answer, "Created hello.txt successfully.")
+                self.assertTrue((Path(tmp) / "hello.txt").exists())
+                self.assertTrue(log_path.exists())
+
+                sample = to_verl_sample(res)
+                self.assertEqual(
+                    sample["input_ids"],
+                    [101, 102, 103, 104, 201, 202, 203, 301, 302, 401, 402],
+                )
+                self.assertEqual(
+                    sample["loss_mask"],
+                    [0, 0, 0, 0, 1, 1, 1, 0, 0, 1, 1],
+                )
+                self.assertEqual(
+                    sample["rollout_log_probs"],
+                    [0.0, 0.0, 0.0, 0.0, -0.11, -0.22, -0.33, 0.0, 0.0, -0.05, -0.02],
+                )
+
+    def test_async_grpo_batch_and_fork(self) -> None:
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                parent_log = Path(tmp) / "parent.v4.jsonl.zstd"
+                async with AsyncDshRlClient(
+                    self._binary(),
+                    base_url=self.base_url,
+                    api_key="test-key",
+                    model="mock-vllm",
+                    max_concurrent=16,
+                ) as client:
+                    adapter = VerlRolloutAdapter(client)
+                    # First create parent log
+                    parent = await client.run(
+                        RolloutRequest(
+                            prompt="Write hello.txt",
+                            cwd=tmp,
+                            session_log_path=str(parent_log),
+                        )
+                    )
+                    self.assertEqual(parent.stop_reason, "completed")
+
+                    # Run 8 concurrent GRPO samples in a single Rust daemon
+                    batch = await adapter.run_grpo_group(
+                        ["Prompt A", "Prompt B"],
+                        n_samples=4,
+                        cwd=tmp,
+                        reward_fn=lambda r: 1.0 if r.stop_reason == "completed" else 0.0,
+                    )
+                    self.assertEqual(len(batch), 8)
+                    self.assertTrue(all(s["reward"] == 1.0 for s in batch))
+
+                    # Deterministically fork 4 branches right after tool/result (seq 6)
+                    branches = await adapter.fork_grpo_branches(
+                        parent_log,
+                        fork_seq=6,
+                        n_branches=4,
+                        cwd=tmp,
+                        reward_fn=lambda r: 1.0 if r.final_answer else 0.0,
+                    )
+                    self.assertEqual(len(branches), 4)
+                    for b in branches:
+                        self.assertEqual(b["parent_trajectory_id"], parent.trajectory_id)
+                        self.assertEqual(b["fork_seq"], 6)
+                        self.assertEqual(b["reward"], 1.0)
+
+        asyncio.run(_run())
+
+
+if __name__ == "__main__":
+    unittest.main()
