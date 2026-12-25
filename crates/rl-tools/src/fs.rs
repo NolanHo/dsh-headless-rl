@@ -1,4 +1,4 @@
-//! Filesystem inspection and editing tools (`fs_read`, `fs_write`, `fs_edit`, `apply_patch`).
+//! Filesystem inspection and editing tools (`read`, `write`, `edit`, `apply_patch`).
 
 use std::path::{Component, Path, PathBuf};
 
@@ -72,59 +72,76 @@ pub struct FsReadTool;
 impl Tool for FsReadTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
-            name: "fs_read".to_string(),
+            name: "read".to_string(),
             description: "Read a UTF-8 text file with 1-indexed line numbers and total line count. Caps output to 500 lines or 64 KiB by default.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "path": {
+                    "file_path": {
                         "type": "string",
                         "description": "Path to file (relative to workspace cwd or absolute)."
                     },
-                    "start_line": {
+                    "offset": {
                         "type": "integer",
                         "minimum": 1,
-                        "description": "Optional 1-indexed first line to read (default 1)."
+                        "description": "Optional 1-based start line to read (default 1)."
                     },
-                    "end_line": {
+                    "limit": {
                         "type": "integer",
                         "minimum": 1,
-                        "description": "Optional 1-indexed inclusive last line to read."
+                        "description": "Optional maximum number of lines to read."
                     }
                 },
-                "required": ["path"]
+                "required": ["file_path"]
             }),
         }
     }
 
     async fn execute(&self, ctx: &ToolContext, args: Value) -> Result<ToolResult> {
-        let Some(raw_path) = args.get("path").and_then(|v| v.as_str()) else {
-            return Ok(tool_error("fs_read", "Missing required string parameter `path`."));
+        let Some(raw_path) = args
+            .get("file_path")
+            .or_else(|| args.get("path"))
+            .and_then(|v| v.as_str())
+        else {
+            return Ok(tool_error(
+                "read",
+                "Missing required string parameter `file_path`.",
+            ));
         };
         let start_line = args
-            .get("start_line")
+            .get("offset")
+            .or_else(|| args.get("start_line"))
             .and_then(|v| v.as_u64())
             .map(|n| (n as usize).max(1))
             .unwrap_or(1);
+        let limit_arg = args
+            .get("limit")
+            .and_then(|v| v.as_u64())
+            .map(|n| n as usize);
         let end_line_arg = args
             .get("end_line")
             .and_then(|v| v.as_u64())
             .map(|n| n as usize);
 
-        if let Some(end) = end_line_arg
-            && end < start_line {
-                return Ok(tool_error(
-                    "fs_read",
-                    format!("Invalid line range: end_line ({end}) < start_line ({start_line})."),
-                ));
-            }
+        if let Some(0) = limit_arg {
+            return Ok(tool_error("read", "Invalid parameter: `limit` must be >= 1."));
+        }
+        if limit_arg.is_none()
+            && let Some(end) = end_line_arg
+            && end < start_line
+        {
+            return Ok(tool_error(
+                "read",
+                format!("Invalid line range: end_line ({end}) < offset ({start_line})."),
+            ));
+        }
 
         let resolved = resolve_path(&ctx.cwd, raw_path);
         let bytes = match ctx.backend.read_file(&resolved).await {
             Ok(b) => b,
             Err(e) => {
                 return Ok(tool_error(
-                    "fs_read",
+                    "read",
                     format!("Failed to read {}: {e}", resolved.display()),
                 ));
             }
@@ -132,7 +149,7 @@ impl Tool for FsReadTool {
 
         if looks_binary(&bytes) {
             return Ok(tool_error(
-                "fs_read",
+                "read",
                 format!(
                     "Cannot read binary file {} ({} bytes; NUL byte detected).",
                     resolved.display(),
@@ -145,7 +162,7 @@ impl Tool for FsReadTool {
             Ok(s) => s,
             Err(_) => {
                 return Ok(tool_error(
-                    "fs_read",
+                    "read",
                     format!(
                         "Cannot read non-UTF-8 / binary file {} ({} bytes).",
                         resolved.display(),
@@ -161,7 +178,7 @@ impl Tool for FsReadTool {
         if total_lines == 0 {
             return Ok(ToolResult {
                 call_id: String::new(),
-                name: "fs_read".to_string(),
+                name: "read".to_string(),
                 content: format!("File: {} (0 lines, empty)\n", raw_path),
                 is_error: false,
                 metadata: Some(json!({
@@ -175,14 +192,23 @@ impl Tool for FsReadTool {
 
         if start_line > total_lines {
             return Ok(tool_error(
-                "fs_read",
+                "read",
                 format!(
-                    "Requested start_line {start_line} exceeds total line count {total_lines} in {raw_path}."
+                    "Requested offset {start_line} exceeds total line count {total_lines} in {raw_path}."
                 ),
             ));
         }
 
-        let requested_end = end_line_arg.unwrap_or(total_lines).min(total_lines);
+        let requested_end = if let Some(limit) = limit_arg {
+            start_line
+                .saturating_add(limit)
+                .saturating_sub(1)
+                .min(total_lines)
+        } else if let Some(end) = end_line_arg {
+            end.min(total_lines)
+        } else {
+            total_lines
+        };
         let capped_end = requested_end.min(start_line + DEFAULT_READ_MAX_LINES - 1);
 
         let mut body = String::new();
@@ -210,7 +236,8 @@ impl Tool for FsReadTool {
             last_included = line_no;
         }
 
-        let truncated_by_lines = capped_end < requested_end || capped_end < total_lines && end_line_arg.is_none();
+        let truncated_by_lines = capped_end < requested_end
+            || (capped_end < total_lines && limit_arg.is_none() && end_line_arg.is_none());
         let truncated = truncated_by_bytes || truncated_by_lines;
 
         let mut out = format!(
@@ -219,14 +246,14 @@ impl Tool for FsReadTool {
         );
         if truncated && last_included < total_lines {
             out.push_str(&format!(
-                "[truncated; call fs_read with start_line={} to continue]\n",
+                "[truncated; call read with offset={} to continue]\n",
                 last_included + 1
             ));
         }
 
         Ok(ToolResult {
             call_id: String::new(),
-            name: "fs_read".to_string(),
+            name: "read".to_string(),
             content: out,
             is_error: false,
             metadata: Some(json!({
@@ -248,12 +275,12 @@ pub struct FsWriteTool;
 impl Tool for FsWriteTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
-            name: "fs_write".to_string(),
+            name: "write".to_string(),
             description: "Write or overwrite a file, automatically creating parent directories.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "path": {
+                    "file_path": {
                         "type": "string",
                         "description": "Target file path (relative to workspace cwd or absolute)."
                     },
@@ -262,17 +289,27 @@ impl Tool for FsWriteTool {
                         "description": "Full text content to write."
                     }
                 },
-                "required": ["path", "content"]
+                "required": ["file_path", "content"]
             }),
         }
     }
 
     async fn execute(&self, ctx: &ToolContext, args: Value) -> Result<ToolResult> {
-        let Some(raw_path) = args.get("path").and_then(|v| v.as_str()) else {
-            return Ok(tool_error("fs_write", "Missing required string parameter `path`."));
+        let Some(raw_path) = args
+            .get("file_path")
+            .or_else(|| args.get("path"))
+            .and_then(|v| v.as_str())
+        else {
+            return Ok(tool_error(
+                "write",
+                "Missing required string parameter `file_path`.",
+            ));
         };
         let Some(content) = args.get("content").and_then(|v| v.as_str()) else {
-            return Ok(tool_error("fs_write", "Missing required string parameter `content`."));
+            return Ok(tool_error(
+                "write",
+                "Missing required string parameter `content`.",
+            ));
         };
 
         let resolved = resolve_path(&ctx.cwd, raw_path);
@@ -282,7 +319,7 @@ impl Tool for FsWriteTool {
         let line_count = content.lines().count();
         Ok(ToolResult {
             call_id: String::new(),
-            name: "fs_write".to_string(),
+            name: "write".to_string(),
             content: format!(
                 "Wrote {} ({} bytes, {} lines).",
                 raw_path, byte_count, line_count
@@ -305,42 +342,63 @@ pub struct FsEditTool;
 impl Tool for FsEditTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
-            name: "fs_edit".to_string(),
-            description: "Perform exact string replacement in a UTF-8 file. Fails with diagnostics if `old_str` matches 0 times or more than once (unless `replace_all: true`).".to_string(),
+            name: "edit".to_string(),
+            description: "Perform exact string replacement in a UTF-8 file. Fails with diagnostics if `old_string` matches 0 times or more than once (unless `replace_all: true`).".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "path": {
+                    "file_path": {
                         "type": "string",
                         "description": "Path to file to edit."
                     },
-                    "old_str": {
+                    "old_string": {
                         "type": "string",
                         "description": "Exact existing text to replace."
                     },
-                    "new_str": {
+                    "new_string": {
                         "type": "string",
                         "description": "Replacement text."
                     },
                     "replace_all": {
                         "type": "boolean",
-                        "description": "Replace every occurrence of `old_str` when true (default false)."
+                        "description": "Replace every occurrence of `old_string` when true (default false)."
                     }
                 },
-                "required": ["path", "old_str", "new_str"]
+                "required": ["file_path", "old_string", "new_string"]
             }),
         }
     }
 
     async fn execute(&self, ctx: &ToolContext, args: Value) -> Result<ToolResult> {
-        let Some(raw_path) = args.get("path").and_then(|v| v.as_str()) else {
-            return Ok(tool_error("fs_edit", "Missing required string parameter `path`."));
+        let Some(raw_path) = args
+            .get("file_path")
+            .or_else(|| args.get("path"))
+            .and_then(|v| v.as_str())
+        else {
+            return Ok(tool_error(
+                "edit",
+                "Missing required string parameter `file_path`.",
+            ));
         };
-        let Some(old_str) = args.get("old_str").and_then(|v| v.as_str()) else {
-            return Ok(tool_error("fs_edit", "Missing required string parameter `old_str`."));
+        let Some(old_str) = args
+            .get("old_string")
+            .or_else(|| args.get("old_str"))
+            .and_then(|v| v.as_str())
+        else {
+            return Ok(tool_error(
+                "edit",
+                "Missing required string parameter `old_string`.",
+            ));
         };
-        let Some(new_str) = args.get("new_str").and_then(|v| v.as_str()) else {
-            return Ok(tool_error("fs_edit", "Missing required string parameter `new_str`."));
+        let Some(new_str) = args
+            .get("new_string")
+            .or_else(|| args.get("new_str"))
+            .and_then(|v| v.as_str())
+        else {
+            return Ok(tool_error(
+                "edit",
+                "Missing required string parameter `new_string`.",
+            ));
         };
         let replace_all = args
             .get("replace_all")
@@ -349,8 +407,8 @@ impl Tool for FsEditTool {
 
         if old_str.is_empty() {
             return Ok(tool_error(
-                "fs_edit",
-                "Parameter `old_str` must not be empty; use `fs_write` to create or overwrite a file.",
+                "edit",
+                "Parameter `old_string` must not be empty; use `write` to create or overwrite a file.",
             ));
         }
 
@@ -359,7 +417,7 @@ impl Tool for FsEditTool {
             Ok(b) => b,
             Err(e) => {
                 return Ok(tool_error(
-                    "fs_edit",
+                    "edit",
                     format!("Failed to read {}: {e}", resolved.display()),
                 ));
             }
@@ -368,7 +426,7 @@ impl Tool for FsEditTool {
             Ok(s) => s,
             Err(_) => {
                 return Ok(tool_error(
-                    "fs_edit",
+                    "edit",
                     format!("Cannot edit non-UTF-8 file {}.", resolved.display()),
                 ));
             }
@@ -379,9 +437,9 @@ impl Tool for FsEditTool {
 
         if count == 0 {
             return Ok(tool_error(
-                "fs_edit",
+                "edit",
                 format!(
-                    "`old_str` not found in {raw_path}. Re-read the file with `fs_read` and verify exact whitespace, indentation, and line endings."
+                    "`old_string` not found in {raw_path}. Re-read the file with `read` and verify exact whitespace, indentation, and line endings."
                 ),
             ));
         }
@@ -392,9 +450,9 @@ impl Tool for FsEditTool {
                 .map(|&off| (content[..off].bytes().filter(|&b| b == b'\n').count() + 1).to_string())
                 .collect();
             return Ok(tool_error(
-                "fs_edit",
+                "edit",
                 format!(
-                    "`old_str` matched {count} times in {raw_path} (starting at lines {}). Include more surrounding context to make the match unique, or pass `replace_all: true`.",
+                    "`old_string` matched {count} times in {raw_path} (starting at lines {}). Include more surrounding context to make the match unique, or pass `replace_all: true`.",
                     match_lines.join(", ")
                 ),
             ));
@@ -410,7 +468,7 @@ impl Tool for FsEditTool {
 
         Ok(ToolResult {
             call_id: String::new(),
-            name: "fs_edit".to_string(),
+            name: "edit".to_string(),
             content: format!("Edited {raw_path}: replaced {replacements} occurrence(s)."),
             is_error: false,
             metadata: Some(json!({
@@ -421,8 +479,8 @@ impl Tool for FsEditTool {
     }
 }
 
-/// Apply standard unified diffs supporting multi-file edits, creation (`/dev/null`),
-/// and deletion with atomic per-file validation and clear line mismatch diagnostics.
+/// Apply DSH/Codex patches (`*** Begin Patch` ... `*** End Patch`) or standard unified diffs
+/// supporting multi-file edits, creation, moves, and deletion with clear mismatch diagnostics.
 #[derive(Debug, Clone, Default)]
 pub struct ApplyPatchTool;
 
@@ -447,31 +505,75 @@ struct FilePatch {
     hunks: Vec<Hunk>,
 }
 
+#[derive(Debug, Clone)]
+enum CodexLine {
+    Context(String),
+    Delete(String),
+    Add(String),
+}
+
+#[derive(Debug, Clone)]
+struct CodexChunk {
+    hints: Vec<String>,
+    lines: Vec<CodexLine>,
+    is_eof: bool,
+}
+
+#[derive(Debug, Clone)]
+enum CodexOp {
+    Add {
+        path: String,
+        lines: Vec<String>,
+    },
+    Delete {
+        path: String,
+    },
+    Update {
+        path: String,
+        move_to: Option<String>,
+        chunks: Vec<CodexChunk>,
+    },
+}
+
 #[async_trait]
 impl Tool for ApplyPatchTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "apply_patch".to_string(),
-            description: "Apply a standard unified diff patch (`--- a/path`, `+++ b/path`, `@@ -l,s +l,s @@` hunks). Supports multi-file patches, file creation (`/dev/null`), and file deletion.".to_string(),
+            description: "Apply a multi-file patch in DSH/Codex patch format (`*** Begin Patch`, `*** Update File:`, `*** Add File:`, `*** Delete File:`, `*** Move to:`, `*** End Patch`) or standard unified diff format (`--- a/path`, `+++ b/path`, `@@ -l,s +l,s @@`).".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "patch": {
+                    "input": {
                         "type": "string",
-                        "description": "Unified diff text to apply."
+                        "description": "Patch text in DSH/Codex patch format or standard unified diff format."
                     }
                 },
-                "required": ["patch"]
+                "required": ["input"]
             }),
         }
     }
 
     async fn execute(&self, ctx: &ToolContext, args: Value) -> Result<ToolResult> {
-        let Some(patch_text) = args.get("patch").and_then(|v| v.as_str()) else {
-            return Ok(tool_error("apply_patch", "Missing required string parameter `patch`."));
+        let Some(patch_text) = args
+            .get("input")
+            .or_else(|| args.get("patch"))
+            .and_then(|v| v.as_str())
+        else {
+            return Ok(tool_error(
+                "apply_patch",
+                "Missing required string parameter `input`.",
+            ));
         };
         if patch_text.trim().is_empty() {
-            return Ok(tool_error("apply_patch", "Parameter `patch` must not be empty."));
+            return Ok(tool_error(
+                "apply_patch",
+                "Parameter `input` must not be empty.",
+            ));
+        }
+
+        if is_codex_patch(patch_text) {
+            return apply_codex_patch(ctx, patch_text).await;
         }
 
         let file_patches = match parse_unified_diff(patch_text) {
@@ -481,7 +583,7 @@ impl Tool for ApplyPatchTool {
         if file_patches.is_empty() {
             return Ok(tool_error(
                 "apply_patch",
-                "No file patches found (`---` / `+++` headers missing).",
+                "No file patches found (`*** Begin Patch` or `---`/`+++` headers missing).",
             ));
         }
 
@@ -823,4 +925,437 @@ fn apply_hunks_to_text(old_text: &str, hunks: &[Hunk], display_path: &str) -> Re
         rendered.push('\n');
     }
     Ok(rendered)
+}
+
+fn is_codex_file_directive(line: &str) -> bool {
+    line == "*** End Patch"
+        || line.starts_with("*** Add File:")
+        || line.starts_with("*** Update File:")
+        || line.starts_with("*** Delete File:")
+}
+
+fn is_codex_patch(text: &str) -> bool {
+    for raw in text.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        return trimmed == "*** Begin Patch"
+            || trimmed.starts_with("*** Add File:")
+            || trimmed.starts_with("*** Update File:")
+            || trimmed.starts_with("*** Delete File:");
+    }
+    false
+}
+
+fn parse_codex_patch(text: &str) -> Result<Vec<CodexOp>> {
+    let raw_lines: Vec<&str> = text
+        .split('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .collect();
+    let mut idx = 0usize;
+
+    while idx < raw_lines.len() && raw_lines[idx].trim().is_empty() {
+        idx += 1;
+    }
+    if idx < raw_lines.len() && raw_lines[idx].trim() == "*** Begin Patch" {
+        idx += 1;
+    }
+
+    let mut ops = Vec::new();
+
+    while idx < raw_lines.len() {
+        let line = raw_lines[idx];
+        let trimmed = line.trim();
+        if trimmed == "*** End Patch" {
+            break;
+        }
+        if trimmed.is_empty() {
+            idx += 1;
+            continue;
+        }
+
+        if let Some(rest) = line.strip_prefix("*** Add File:") {
+            let path = rest.trim().to_string();
+            if path.is_empty() {
+                bail!("`*** Add File:` requires a file path at line {}", idx + 1);
+            }
+            idx += 1;
+            let mut added_lines = Vec::new();
+            while idx < raw_lines.len() && !is_codex_file_directive(raw_lines[idx]) {
+                let cur = raw_lines[idx];
+                if let Some(content) = cur.strip_prefix('+') {
+                    added_lines.push(content.to_string());
+                } else {
+                    bail!(
+                        "Add File `{path}` expected `+`-prefixed line at patch line {}, found {cur:?}",
+                        idx + 1
+                    );
+                }
+                idx += 1;
+            }
+            ops.push(CodexOp::Add {
+                path,
+                lines: added_lines,
+            });
+        } else if let Some(rest) = line.strip_prefix("*** Delete File:") {
+            let path = rest.trim().to_string();
+            if path.is_empty() {
+                bail!("`*** Delete File:` requires a file path at line {}", idx + 1);
+            }
+            idx += 1;
+            ops.push(CodexOp::Delete { path });
+        } else if let Some(rest) = line.strip_prefix("*** Update File:") {
+            let path = rest.trim().to_string();
+            if path.is_empty() {
+                bail!("`*** Update File:` requires a file path at line {}", idx + 1);
+            }
+            idx += 1;
+
+            let move_to = if idx < raw_lines.len()
+                && let Some(dest) = raw_lines[idx].strip_prefix("*** Move to:")
+            {
+                let dest_trimmed = dest.trim().to_string();
+                if dest_trimmed.is_empty() {
+                    bail!("`*** Move to:` requires a target path at line {}", idx + 1);
+                }
+                idx += 1;
+                Some(dest_trimmed)
+            } else {
+                None
+            };
+
+            let mut chunks = Vec::new();
+            while idx < raw_lines.len() && !is_codex_file_directive(raw_lines[idx]) {
+                let mut hints = Vec::new();
+                while idx < raw_lines.len() && raw_lines[idx].starts_with("@@") {
+                    let hint = raw_lines[idx]
+                        .strip_prefix("@@")
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    if !hint.is_empty() {
+                        hints.push(hint);
+                    }
+                    idx += 1;
+                }
+
+                let mut clines = Vec::new();
+                let mut is_eof = false;
+                while idx < raw_lines.len()
+                    && !is_codex_file_directive(raw_lines[idx])
+                    && !raw_lines[idx].starts_with("@@")
+                {
+                    let cur = raw_lines[idx];
+                    if cur == "*** End of File" {
+                        is_eof = true;
+                        idx += 1;
+                        break;
+                    } else if let Some(c) = cur.strip_prefix(' ') {
+                        clines.push(CodexLine::Context(c.to_string()));
+                    } else if let Some(d) = cur.strip_prefix('-') {
+                        clines.push(CodexLine::Delete(d.to_string()));
+                    } else if let Some(a) = cur.strip_prefix('+') {
+                        clines.push(CodexLine::Add(a.to_string()));
+                    } else if cur.is_empty() {
+                        // Tolerate stripped leading space on blank context lines unless at end of file section.
+                        let next_is_boundary = raw_lines
+                            .get(idx + 1)
+                            .is_none_or(|n| is_codex_file_directive(n) || n.starts_with("@@"));
+                        if next_is_boundary {
+                            idx += 1;
+                            break;
+                        }
+                        clines.push(CodexLine::Context(String::new()));
+                    } else {
+                        bail!(
+                            "Update File `{path}` unexpected line at patch line {}: {cur:?}",
+                            idx + 1
+                        );
+                    }
+                    idx += 1;
+                }
+
+                if !clines.is_empty() {
+                    chunks.push(CodexChunk {
+                        hints,
+                        lines: clines,
+                        is_eof,
+                    });
+                } else if hints.is_empty() {
+                    break;
+                }
+            }
+
+            if chunks.is_empty() && move_to.is_none() {
+                bail!("Update File `{path}` contains no hunks and no `*** Move to:` target.");
+            }
+            ops.push(CodexOp::Update {
+                path,
+                move_to,
+                chunks,
+            });
+        } else {
+            bail!(
+                "Unexpected patch directive at line {}: {line:?}",
+                idx + 1
+            );
+        }
+    }
+
+    Ok(ops)
+}
+
+fn find_codex_sequence(
+    haystack: &[String],
+    needle: &[&str],
+    start: usize,
+    eof: bool,
+) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(if eof { haystack.len() } else { start.min(haystack.len()) });
+    }
+    if needle.len() > haystack.len() {
+        return None;
+    }
+    let max_start = haystack.len() - needle.len();
+    if start > max_start {
+        return None;
+    }
+
+    let matches_at = |pos: usize, mode: u8| -> bool {
+        needle.iter().enumerate().all(|(off, exp)| {
+            let act = haystack[pos + off].as_str();
+            match mode {
+                0 => act == *exp,
+                1 => act.trim_end() == exp.trim_end(),
+                _ => act.trim() == exp.trim(),
+            }
+        })
+    };
+
+    if eof {
+        for mode in 0..3 {
+            if matches_at(max_start, mode) {
+                return Some(max_start);
+            }
+        }
+    }
+
+    for mode in 0..3 {
+        for pos in start..=max_start {
+            if matches_at(pos, mode) {
+                return Some(pos);
+            }
+        }
+    }
+    None
+}
+
+fn apply_codex_chunks(old_text: &str, chunks: &[CodexChunk], display_path: &str) -> Result<String> {
+    let (old_lines, old_trailing_nl) = split_lines_preserve_meta(old_text);
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut cursor: usize = 0;
+    let output_trailing_nl = if old_text.is_empty() {
+        true
+    } else {
+        old_trailing_nl
+    };
+
+    for (chunk_idx, chunk) in chunks.iter().enumerate() {
+        let mut search_start = cursor;
+        for hint in &chunk.hints {
+            let found = old_lines[search_start..]
+                .iter()
+                .position(|l| l == hint)
+                .or_else(|| {
+                    old_lines[search_start..]
+                        .iter()
+                        .position(|l| l.trim() == hint.trim())
+                });
+            if let Some(rel) = found {
+                search_start += rel;
+            }
+        }
+
+        let old_seq: Vec<&str> = chunk
+            .lines
+            .iter()
+            .filter_map(|l| match l {
+                CodexLine::Context(s) | CodexLine::Delete(s) => Some(s.as_str()),
+                CodexLine::Add(_) => None,
+            })
+            .collect();
+
+        if old_seq.is_empty() {
+            let insert_at = if chunk.is_eof {
+                old_lines.len()
+            } else {
+                search_start.min(old_lines.len())
+            };
+            out_lines.extend_from_slice(&old_lines[cursor..insert_at]);
+            for l in &chunk.lines {
+                if let CodexLine::Add(added) = l {
+                    out_lines.push(added.clone());
+                }
+            }
+            cursor = insert_at;
+            continue;
+        }
+
+        let matched_pos = find_codex_sequence(&old_lines, &old_seq, search_start, chunk.is_eof)
+            .or_else(|| {
+                if search_start > cursor {
+                    find_codex_sequence(&old_lines, &old_seq, cursor, chunk.is_eof)
+                } else {
+                    None
+                }
+            });
+
+        let Some(match_idx) = matched_pos else {
+            let preview = old_seq.first().copied().unwrap_or("");
+            bail!(
+                "Patch mismatch in {display_path} chunk #{}: could not locate expected lines starting with {preview:?}.",
+                chunk_idx + 1
+            );
+        };
+
+        out_lines.extend_from_slice(&old_lines[cursor..match_idx]);
+        let mut old_pos = match_idx;
+        for l in &chunk.lines {
+            match l {
+                CodexLine::Context(_) => {
+                    out_lines.push(old_lines[old_pos].clone());
+                    old_pos += 1;
+                }
+                CodexLine::Delete(_) => {
+                    old_pos += 1;
+                }
+                CodexLine::Add(added) => {
+                    out_lines.push(added.clone());
+                }
+            }
+        }
+        cursor = match_idx + old_seq.len();
+    }
+
+    out_lines.extend_from_slice(&old_lines[cursor..]);
+    if out_lines.is_empty() {
+        return Ok(String::new());
+    }
+    let mut rendered = out_lines.join("\n");
+    if output_trailing_nl {
+        rendered.push('\n');
+    }
+    Ok(rendered)
+}
+
+async fn apply_codex_patch(ctx: &ToolContext, patch_text: &str) -> Result<ToolResult> {
+    let ops = match parse_codex_patch(patch_text) {
+        Ok(ops) => ops,
+        Err(e) => return Ok(tool_error("apply_patch", format!("Invalid patch: {e}"))),
+    };
+    if ops.is_empty() {
+        return Ok(tool_error(
+            "apply_patch",
+            "No file operations found in patch.",
+        ));
+    }
+
+    let mut summary_lines = Vec::new();
+    let mut applied_files = Vec::new();
+
+    for op in &ops {
+        match op {
+            CodexOp::Add { path, lines } => {
+                let target = resolve_path(&ctx.cwd, path);
+                let mut content = lines.join("\n");
+                if !lines.is_empty() {
+                    content.push('\n');
+                }
+                ctx.backend.write_file(&target, content.as_bytes()).await?;
+                summary_lines.push(format!("A {path}"));
+                applied_files.push(json!({ "action": "create", "path": path }));
+            }
+            CodexOp::Delete { path } => {
+                let target = resolve_path(&ctx.cwd, path);
+                if let Err(e) = ctx.backend.read_file(&target).await {
+                    return Ok(tool_error(
+                        "apply_patch",
+                        format!("Cannot delete {path}: failed to read file: {e}"),
+                    ));
+                }
+                tokio::fs::remove_file(&target).await?;
+                summary_lines.push(format!("D {path}"));
+                applied_files.push(json!({ "action": "delete", "path": path }));
+            }
+            CodexOp::Update {
+                path,
+                move_to,
+                chunks,
+            } => {
+                let src = resolve_path(&ctx.cwd, path);
+                let old_bytes = match ctx.backend.read_file(&src).await {
+                    Ok(b) => b,
+                    Err(e) => {
+                        return Ok(tool_error(
+                            "apply_patch",
+                            format!("Cannot patch {path}: failed to read file: {e}"),
+                        ));
+                    }
+                };
+                let old_text = match String::from_utf8(old_bytes) {
+                    Ok(s) => s,
+                    Err(_) => {
+                        return Ok(tool_error(
+                            "apply_patch",
+                            format!("Cannot patch non-UTF-8 file {path}."),
+                        ));
+                    }
+                };
+                let new_content = if chunks.is_empty() {
+                    old_text
+                } else {
+                    match apply_codex_chunks(&old_text, chunks, path) {
+                        Ok(s) => s,
+                        Err(e) => return Ok(tool_error("apply_patch", e.to_string())),
+                    }
+                };
+
+                if let Some(dest_rel) = move_to {
+                    let dest = resolve_path(&ctx.cwd, dest_rel);
+                    ctx.backend
+                        .write_file(&dest, new_content.as_bytes())
+                        .await?;
+                    if dest != src {
+                        tokio::fs::remove_file(&src).await?;
+                    }
+                    summary_lines.push(format!("R {path} -> {dest_rel}"));
+                    applied_files.push(json!({
+                        "action": "move",
+                        "from": path,
+                        "path": dest_rel,
+                    }));
+                } else {
+                    ctx.backend
+                        .write_file(&src, new_content.as_bytes())
+                        .await?;
+                    summary_lines.push(format!("M {path}"));
+                    applied_files.push(json!({ "action": "modify", "path": path }));
+                }
+            }
+        }
+    }
+
+    Ok(ToolResult {
+        call_id: String::new(),
+        name: "apply_patch".to_string(),
+        content: format!(
+            "Applied patch to {} file(s):\n{}",
+            applied_files.len(),
+            summary_lines.join("\n")
+        ),
+        is_error: false,
+        metadata: Some(json!({ "files": applied_files })),
+    })
 }

@@ -57,6 +57,10 @@ pub enum SubagentStatus {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SubagentOutput {
     pub agent_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
     pub task: String,
     pub status: SubagentStatus,
     pub final_answer: Option<String>,
@@ -69,6 +73,8 @@ pub struct SubagentOutput {
 
 struct ChildEntry {
     agent_id: String,
+    name: Option<String>,
+    description: Option<String>,
     task: String,
     status: SubagentStatus,
     output: Option<SubagentOutput>,
@@ -123,6 +129,8 @@ impl SubagentManager {
         &self,
         ctx: &ToolContext,
         task: &str,
+        name: Option<String>,
+        description: Option<String>,
         max_steps: u32,
         system_prompt: Option<String>,
     ) -> Result<SubagentOutput> {
@@ -136,6 +144,8 @@ impl SubagentManager {
         match runner.run(child_cfg, task).await {
             Ok(rec) => Ok(SubagentOutput {
                 agent_id,
+                name,
+                description,
                 task: task.to_string(),
                 status: SubagentStatus::Completed,
                 final_answer: rec.final_answer,
@@ -146,6 +156,8 @@ impl SubagentManager {
             }),
             Err(err) => Ok(SubagentOutput {
                 agent_id,
+                name,
+                description,
                 task: task.to_string(),
                 status: SubagentStatus::Failed,
                 final_answer: None,
@@ -161,6 +173,8 @@ impl SubagentManager {
         self: &Arc<Self>,
         ctx: &ToolContext,
         task: String,
+        name: Option<String>,
+        description: Option<String>,
         max_steps: u32,
         system_prompt: Option<String>,
     ) -> Result<String> {
@@ -175,6 +189,8 @@ impl SubagentManager {
             let mut map = self.children.lock().unwrap();
             map.entry(ctx.session_id.clone()).or_default().push(ChildEntry {
                 agent_id: agent_id.clone(),
+                name: name.clone(),
+                description: description.clone(),
                 task: task.clone(),
                 status: SubagentStatus::Running,
                 output: None,
@@ -196,6 +212,8 @@ impl SubagentManager {
                     SubagentStatus::Completed,
                     SubagentOutput {
                         agent_id: aid.clone(),
+                        name: name.clone(),
+                        description: description.clone(),
                         task: task.clone(),
                         status: SubagentStatus::Completed,
                         final_answer: rec.final_answer,
@@ -209,6 +227,8 @@ impl SubagentManager {
                     SubagentStatus::Failed,
                     SubagentOutput {
                         agent_id: aid.clone(),
+                        name: name.clone(),
+                        description: description.clone(),
                         task: task.clone(),
                         status: SubagentStatus::Failed,
                         final_answer: None,
@@ -289,6 +309,8 @@ impl SubagentManager {
                     } else {
                         results.push(SubagentOutput {
                             agent_id: entry.agent_id.clone(),
+                            name: entry.name.clone(),
+                            description: entry.description.clone(),
                             task: entry.task.clone(),
                             status: entry.status,
                             final_answer: None,
@@ -315,6 +337,8 @@ impl SubagentManager {
             .map(|e| {
                 json!({
                     "agent_id": e.agent_id,
+                    "name": e.name,
+                    "description": e.description,
                     "task": e.task,
                     "status": e.status,
                     "consumed": e.consumed,
@@ -363,9 +387,17 @@ impl Tool for SubagentTool {
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "task": {
+                    "prompt": {
                         "type": "string",
-                        "description": "Clear description of the subtask for the child agent."
+                        "description": "Clear prompt / task instructions for the child agent."
+                    },
+                    "description": {
+                        "type": "string",
+                        "description": "Optional short summary describing what the subagent will do."
+                    },
+                    "name": {
+                        "type": "string",
+                        "description": "Optional human-readable label for the subagent."
                     },
                     "background": {
                         "type": "boolean",
@@ -381,7 +413,7 @@ impl Tool for SubagentTool {
                         "description": "Optional custom system prompt for the child agent."
                     }
                 },
-                "required": ["task"]
+                "required": ["prompt"]
             }),
         }
     }
@@ -401,7 +433,8 @@ impl Tool for SubagentTool {
         }
 
         let Some(task) = args
-            .get("task")
+            .get("prompt")
+            .or_else(|| args.get("task"))
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -409,12 +442,24 @@ impl Tool for SubagentTool {
             return Ok(ToolResult {
                 call_id: String::new(),
                 name: "subagent".into(),
-                content: "Missing required non-empty argument `task`.".into(),
+                content: "Missing required non-empty argument `prompt`.".into(),
                 is_error: true,
                 metadata: None,
             });
         };
 
+        let name = args
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let description = args
+            .get("description")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         let background = args
             .get("background")
             .and_then(|v| v.as_bool())
@@ -430,10 +475,14 @@ impl Tool for SubagentTool {
             .map(str::to_string);
 
         if background {
-            match self
-                .manager
-                .spawn_background(ctx, task.to_string(), max_steps, system_prompt)
-            {
+            match self.manager.spawn_background(
+                ctx,
+                task.to_string(),
+                name,
+                description,
+                max_steps,
+                system_prompt,
+            ) {
                 Ok(agent_id) => {
                     let payload = json!({
                         "agent_id": agent_id,
@@ -458,7 +507,7 @@ impl Tool for SubagentTool {
         } else {
             match self
                 .manager
-                .run_foreground(ctx, task, max_steps, system_prompt)
+                .run_foreground(ctx, task, name, description, max_steps, system_prompt)
                 .await
             {
                 Ok(out) => {
@@ -708,16 +757,32 @@ mod tests {
         let tool = SubagentTool::new(manager);
 
         let res = tool
-            .execute(&ctx, json!({"task": "compute answer"}))
+            .execute(
+                &ctx,
+                json!({
+                    "prompt": "compute answer",
+                    "name": "math-worker",
+                    "description": "Compute 42"
+                }),
+            )
             .await
             .unwrap();
         assert!(!res.is_error);
         let out: SubagentOutput = serde_json::from_value(res.metadata.unwrap()).unwrap();
         assert_eq!(out.status, SubagentStatus::Completed);
+        assert_eq!(out.name.as_deref(), Some("math-worker"));
+        assert_eq!(out.description.as_deref(), Some("Compute 42"));
         assert_eq!(out.final_answer.as_deref(), Some("child computed 42"));
         assert_eq!(out.stop_reason, Some(RolloutStopReason::Completed));
         assert_eq!(out.steps, 1);
         assert_eq!(out.usage.total_tokens(), 20);
+
+        // Legacy `task` alias continues to work.
+        let legacy = tool
+            .execute(&ctx, json!({"task": "compute legacy"}))
+            .await
+            .unwrap();
+        assert!(!legacy.is_error);
     }
 
     #[tokio::test]

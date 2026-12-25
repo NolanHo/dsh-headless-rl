@@ -179,7 +179,11 @@ impl Tool for GoalTool {
                     },
                     "goal": {
                         "type": "string",
-                        "description": "Goal description (required when action is `set`)."
+                        "description": "Goal description (required when action is `set`; alias: `objective`)."
+                    },
+                    "objective": {
+                        "type": "string",
+                        "description": "Alias for `goal` when action is `set`."
                     },
                     "criteria": {
                         "type": "array",
@@ -220,6 +224,7 @@ impl Tool for GoalTool {
             "set" => {
                 let goal_text = args
                     .get("goal")
+                    .or_else(|| args.get("objective"))
                     .and_then(|v| v.as_str())
                     .map(str::trim)
                     .unwrap_or("");
@@ -227,7 +232,7 @@ impl Tool for GoalTool {
                     return Ok(ToolResult {
                         call_id: String::new(),
                         name: "goal".to_string(),
-                        content: "`goal` action `set` requires a non-empty `goal` string."
+                        content: "`goal` action `set` requires a non-empty `goal` (or `objective`) string."
                             .to_string(),
                         is_error: true,
                         metadata: None,
@@ -682,5 +687,22 @@ mod tests {
             .await
             .unwrap();
         assert!(err_complete.is_error);
+
+        // `objective` alias on `set`
+        let obj_res = tool
+            .execute(
+                &ctx,
+                json!({
+                    "action": "set",
+                    "objective": "Verify objective alias"
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(!obj_res.is_error);
+        assert_eq!(
+            plugin.state_snapshot("goal-crud").goal.as_deref(),
+            Some("Verify objective alias")
+        );
     }
 }

@@ -20,6 +20,13 @@ from dsh_headless_rl import (
 )
 
 
+class _MockVllmServer(http.server.ThreadingHTTPServer):
+    def __init__(self, server_address: tuple[str, int], handler_cls: type[http.server.BaseHTTPRequestHandler]) -> None:
+        super().__init__(server_address, handler_cls)
+        self.tool_names_lock = threading.Lock()
+        self.last_tool_names: list[str] = []
+
+
 class _MockVllmHandler(http.server.BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: object) -> None:  # noqa: A002
         return
@@ -28,15 +35,24 @@ class _MockVllmHandler(http.server.BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", "0"))
         body = json.loads(self.rfile.read(length).decode("utf-8"))
         messages = body.get("messages", [])
+        tools = body.get("tools", [])
+        tool_names = [
+            t.get("function", {}).get("name", "")
+            for t in tools
+            if isinstance(t, dict)
+        ]
+        if isinstance(self.server, _MockVllmServer):
+            with self.server.tool_names_lock:
+                self.server.last_tool_names = tool_names
         has_tool_result = any(m.get("role") == "tool" for m in messages)
         stream = bool(body.get("stream", True))
 
         if not has_tool_result:
-            # Step 1: request fs_write tool call with exact vLLM token_ids + logprobs
+            # Step 1: request official DSH `write` tool call with exact vLLM token_ids + logprobs
             prompt_tids = [101, 102, 103, 104]
             resp_tids = [201, 202, 203]
             resp_lps = [-0.11, -0.22, -0.33]
-            tool_args = json.dumps({"path": "hello.txt", "content": "from-rl-tool\n"})
+            tool_args = json.dumps({"file_path": "hello.txt", "content": "from-rl-tool\n"})
             if stream:
                 self._send_sse(
                     [
@@ -55,7 +71,7 @@ class _MockVllmHandler(http.server.BaseHTTPRequestHandler):
                                                 "id": "call_write_1",
                                                 "type": "function",
                                                 "function": {
-                                                    "name": "fs_write",
+                                                    "name": "write",
                                                     "arguments": tool_args,
                                                 },
                                             }
@@ -125,13 +141,13 @@ class _MockVllmHandler(http.server.BaseHTTPRequestHandler):
 
 
 class TestVerlBridge(unittest.TestCase):
-    server: http.server.ThreadingHTTPServer
+    server: _MockVllmServer
     thread: threading.Thread
     base_url: str
 
     @classmethod
     def setUpClass(cls) -> None:
-        cls.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _MockVllmHandler)
+        cls.server = _MockVllmServer(("127.0.0.1", 0), _MockVllmHandler)
         port = cls.server.server_address[1]
         cls.base_url = f"http://127.0.0.1:{port}"
         cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
@@ -193,6 +209,25 @@ class TestVerlBridge(unittest.TestCase):
                     sample["rollout_log_probs"],
                     [0.0, 0.0, 0.0, 0.0, -0.11, -0.22, -0.33, 0.0, 0.0, -0.05, -0.02],
                 )
+                with self.server.tool_names_lock:
+                    default_tools = set(self.server.last_tool_names)
+                for expected in ("read", "write", "edit", "apply_patch", "todo_write", "run_code", "goal"):
+                    self.assertIn(expected, default_tools)
+
+                # Toggle hybrid_ptc=False: removes `run_code` while keeping Tier B (`goal`) active
+                res_no_ptc = client.run(
+                    RolloutRequest(
+                        prompt="Write hello.txt without PTC",
+                        cwd=tmp,
+                        hybrid_ptc=False,
+                    )
+                )
+                self.assertEqual(res_no_ptc.stop_reason, "completed")
+                with self.server.tool_names_lock:
+                    no_ptc_tools = set(self.server.last_tool_names)
+                self.assertNotIn("run_code", no_ptc_tools)
+                self.assertIn("goal", no_ptc_tools)
+                self.assertIn("write", no_ptc_tools)
 
     def test_async_grpo_batch_and_fork(self) -> None:
         async def _run() -> None:

@@ -1,8 +1,8 @@
 //! Built-in workspace tools for `dsh-headless-rl`:
 //! - Shell & background job management (`bash`, `job_output`, `job_list`, `job_kill`)
-//! - Filesystem operations (`fs_read`, `fs_write`, `fs_edit`, `apply_patch`)
+//! - Filesystem operations (`read`, `write`, `edit`, `apply_patch`)
 //! - Gitignore-aware search (`glob`, `grep`)
-//! - Structured task tracking (`todo`)
+//! - Structured task tracking (`todo_write`)
 
 pub mod bash;
 pub mod fs;
@@ -101,13 +101,13 @@ mod tests {
             "job_output",
             "job_list",
             "job_kill",
-            "fs_read",
-            "fs_write",
-            "fs_edit",
+            "read",
+            "write",
+            "edit",
             "apply_patch",
             "glob",
             "grep",
-            "todo",
+            "todo_write",
         ] {
             assert!(
                 names.iter().any(|n| n == expected),
@@ -199,9 +199,16 @@ mod tests {
         // Verify output file was persisted under scratch_dir/jobs
         assert!(scratch.path().join("jobs").join(format!("{jid1}.out")).exists());
 
-        // Long-running background job -> list -> kill
+        // Long-running background job -> list -> kill (testing DSH primary params too)
         let long = bash
-            .execute(&ctx, json!({ "command": "sleep 30", "background": true }))
+            .execute(
+                &ctx,
+                json!({
+                    "command": "sleep 30",
+                    "workdir": ".",
+                    "run_in_background": true
+                }),
+            )
             .await
             .unwrap();
         let jid2 = long.metadata.as_ref().unwrap()["job_id"]
@@ -214,11 +221,18 @@ mod tests {
         assert!(listed.content.contains(&jid1));
         assert!(listed.content.contains(&jid2));
 
-        let killed = job_kill.execute(&ctx, json!({ "job_id": jid2 })).await.unwrap();
+        let killed = job_kill
+            .execute(&ctx, json!({ "job_id": jid2, "reason": "test cleanup" }))
+            .await
+            .unwrap();
         assert!(!killed.is_error);
         assert_eq!(killed.metadata.as_ref().unwrap()["killed"], true);
+        assert!(killed.content.contains("test cleanup"));
 
-        let after_kill = job_out.execute(&ctx, json!({ "job_id": jid2 })).await.unwrap();
+        let after_kill = job_out
+            .execute(&ctx, json!({ "job_id": jid2, "wait": true, "timeout_ms": 1000 }))
+            .await
+            .unwrap();
         assert_eq!(after_kill.metadata.as_ref().unwrap()["status"], "exited");
     }
 
@@ -277,45 +291,57 @@ mod tests {
             .execute(
                 &ctx,
                 json!({
-                    "path": "nested/hello.txt",
+                    "file_path": "nested/hello.txt",
                     "content": "alpha\nbeta\ngamma\nbeta\n"
                 }),
             )
             .await
             .unwrap();
         assert!(!w.is_error);
+        assert_eq!(w.name, "write");
         assert_eq!(w.metadata.as_ref().unwrap()["lines"], 4);
 
+        // Primary DSH params: file_path + offset + limit
         let r = read_tool
-            .execute(&ctx, json!({ "path": "nested/hello.txt", "start_line": 2, "end_line": 3 }))
+            .execute(&ctx, json!({ "file_path": "nested/hello.txt", "offset": 2, "limit": 2 }))
             .await
             .unwrap();
         assert!(!r.is_error);
+        assert_eq!(r.name, "read");
         assert!(r.content.contains("lines 2-3 of 4"));
         assert!(r.content.contains("2: beta"));
         assert!(r.content.contains("3: gamma"));
         assert!(!r.content.contains("1: alpha"));
 
+        // Legacy alias params: path + start_line + end_line
+        let r_legacy = read_tool
+            .execute(&ctx, json!({ "path": "nested/hello.txt", "start_line": 2, "end_line": 3 }))
+            .await
+            .unwrap();
+        assert!(!r_legacy.is_error);
+        assert!(r_legacy.content.contains("lines 2-3 of 4"));
+
         // Binary rejection
         std::fs::write(dir.path().join("bin.dat"), b"\x00\x01\x02binary").unwrap();
         let bin_r = read_tool
-            .execute(&ctx, json!({ "path": "bin.dat" }))
+            .execute(&ctx, json!({ "file_path": "bin.dat" }))
             .await
             .unwrap();
         assert!(bin_r.is_error);
         assert!(bin_r.content.to_lowercase().contains("binary"));
 
-        // Edit with 0 matches -> error
+        // Edit with 0 matches -> error (primary params)
         let e0 = edit_tool
             .execute(
                 &ctx,
-                json!({ "path": "nested/hello.txt", "old_str": "missing", "new_str": "x" }),
+                json!({ "file_path": "nested/hello.txt", "old_string": "missing", "new_string": "x" }),
             )
             .await
             .unwrap();
         assert!(e0.is_error);
+        assert_eq!(e0.name, "edit");
 
-        // Edit with >1 matches and replace_all=false -> error with diagnostics
+        // Edit with >1 matches and replace_all=false -> error with diagnostics (legacy aliases)
         let em = edit_tool
             .execute(
                 &ctx,
@@ -326,14 +352,14 @@ mod tests {
         assert!(em.is_error);
         assert!(em.content.contains("matched 2 times"));
 
-        // Edit with replace_all=true -> succeeds
+        // Edit with replace_all=true -> succeeds (primary params)
         let e_all = edit_tool
             .execute(
                 &ctx,
                 json!({
-                    "path": "nested/hello.txt",
-                    "old_str": "beta",
-                    "new_str": "BETA",
+                    "file_path": "nested/hello.txt",
+                    "old_string": "beta",
+                    "new_string": "BETA",
                     "replace_all": true
                 }),
             )
@@ -343,6 +369,52 @@ mod tests {
         assert_eq!(e_all.metadata.as_ref().unwrap()["replacements"], 2);
         let final_text = std::fs::read_to_string(dir.path().join("nested/hello.txt")).unwrap();
         assert_eq!(final_text, "alpha\nBETA\ngamma\nBETA\n");
+    }
+
+    #[tokio::test]
+    async fn apply_patch_codex_format_add_update_move_delete() {
+        let dir = tempdir().unwrap();
+        let scratch = tempdir().unwrap();
+        let ctx = make_ctx(dir.path(), scratch.path());
+        let patch_tool = ApplyPatchTool;
+
+        std::fs::write(
+            dir.path().join("src.rs"),
+            "fn alpha() {\n    let x = 1;\n}\n\nfn beta() {\n    let y = 2;\n}\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("obsolete.txt"), "remove me\n").unwrap();
+
+        let codex_patch = "\
+*** Begin Patch
+*** Update File: src.rs
+*** Move to: moved/src_renamed.rs
+@@ fn beta()
+ fn beta() {
+-    let y = 2;
++    let y = 42;
+ }
+*** Add File: added/hello.txt
++line one
++line two
+*** Delete File: obsolete.txt
+*** End Patch
+";
+        let res = patch_tool
+            .execute(&ctx, json!({ "input": codex_patch }))
+            .await
+            .unwrap();
+        assert!(!res.is_error, "unexpected codex patch error: {}", res.content);
+        assert!(!dir.path().join("src.rs").exists());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("moved/src_renamed.rs")).unwrap(),
+            "fn alpha() {\n    let x = 1;\n}\n\nfn beta() {\n    let y = 42;\n}\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("added/hello.txt")).unwrap(),
+            "line one\nline two\n"
+        );
+        assert!(!dir.path().join("obsolete.txt").exists());
     }
 
     #[tokio::test]
@@ -501,13 +573,12 @@ mod tests {
         assert!(invalid.is_error);
         assert!(invalid.content.contains("Invalid status"));
 
-        // Valid write
+        // Valid write using primary DSH `todos` param
         let written = todo_tool
             .execute(
                 &ctx,
                 json!({
-                    "action": "write",
-                    "items": [
+                    "todos": [
                         { "content": "Write tools", "status": "completed", "priority": "high" },
                         { "id": "t2", "content": "Run cargo test", "status": "in_progress", "priority": "high" },
                         { "content": "Polish docs", "status": "pending" }
@@ -517,8 +588,10 @@ mod tests {
             .await
             .unwrap();
         assert!(!written.is_error);
+        assert_eq!(written.name, "todo_write");
         assert_eq!(written.metadata.as_ref().unwrap()["count"], 3);
 
+        // Legacy `{ action: "read" }` still works
         let read_back = todo_tool
             .execute(&ctx, json!({ "action": "read" }))
             .await
@@ -531,5 +604,19 @@ mod tests {
         assert_eq!(snap.len(), 2);
         assert!(snap[0].contains("t2"));
         assert!(snap[1].contains("Polish docs"));
+
+        // Legacy `{ action: "write", items: [...] }` still works
+        let legacy_write = todo_tool
+            .execute(
+                &ctx,
+                json!({
+                    "action": "write",
+                    "items": [{ "content": "Legacy item", "status": "pending" }]
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(!legacy_write.is_error);
+        assert_eq!(store.snapshot_lines().len(), 1);
     }
 }

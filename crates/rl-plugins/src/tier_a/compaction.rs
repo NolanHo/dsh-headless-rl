@@ -176,10 +176,40 @@ fn truncate_chars(s: &str, max_chars: usize) -> &str {
     }
 }
 
+fn extract_patch_paths(patch_text: &str, seen: &mut HashSet<String>, paths: &mut Vec<String>) {
+    for raw in patch_text.lines() {
+        let line = raw.trim();
+        let candidate = line
+            .strip_prefix("*** Update File:")
+            .or_else(|| line.strip_prefix("*** Add File:"))
+            .or_else(|| line.strip_prefix("*** Delete File:"))
+            .or_else(|| line.strip_prefix("*** Move to:"))
+            .map(str::trim)
+            .or_else(|| {
+                line.strip_prefix("+++ ")
+                    .or_else(|| line.strip_prefix("--- "))
+                    .map(|rest| {
+                        let part = rest.split('\t').next().unwrap_or(rest).trim().trim_matches('"');
+                        part.strip_prefix("a/")
+                            .or_else(|| part.strip_prefix("b/"))
+                            .unwrap_or(part)
+                    })
+            });
+
+        if let Some(p) = candidate
+            && !p.is_empty()
+            && p != "/dev/null"
+            && seen.insert(p.to_string())
+        {
+            paths.push(p.to_string());
+        }
+    }
+}
+
 fn extract_touched_files(messages: &[ChatMessage]) -> Vec<String> {
     const PATH_KEYS: [&str; 6] = [
-        "path",
         "file_path",
+        "path",
         "filepath",
         "target_path",
         "filename",
@@ -190,7 +220,25 @@ fn extract_touched_files(messages: &[ChatMessage]) -> Vec<String> {
 
     for msg in messages {
         for tc in &msg.tool_calls {
-            if let Value::Object(map) = &tc.arguments {
+            let Value::Object(map) = &tc.arguments else {
+                continue;
+            };
+            // Track explicit file-path arguments across DSH (`write`, `edit`, `read`)
+            // and legacy (`fs_write`, `fs_edit`, `edit_file`, `read_file`) tools.
+            let is_file_tool = matches!(
+                tc.name.as_str(),
+                "write"
+                    | "edit"
+                    | "read"
+                    | "fs_write"
+                    | "fs_edit"
+                    | "fs_read"
+                    | "edit_file"
+                    | "write_file"
+                    | "read_file"
+                    | "code_structure"
+            );
+            if is_file_tool || map.contains_key("file_path") || map.contains_key("path") {
                 for key in PATH_KEYS {
                     if let Some(p) = map.get(key).and_then(|v| v.as_str()) {
                         let trimmed = p.trim();
@@ -209,6 +257,14 @@ fn extract_touched_files(messages: &[ChatMessage]) -> Vec<String> {
                         }
                     }
                 }
+            }
+            if tc.name == "apply_patch"
+                && let Some(patch_text) = map
+                    .get("input")
+                    .or_else(|| map.get("patch"))
+                    .and_then(|v| v.as_str())
+            {
+                extract_patch_paths(patch_text, &mut seen, &mut paths);
             }
         }
     }
@@ -559,5 +615,71 @@ mod tests {
             .as_deref()
             .unwrap()
             .contains("Deterministic fallback compaction"));
+    }
+
+    #[test]
+    fn extracts_touched_files_from_dsh_and_legacy_tools_and_apply_patch() {
+        let messages = vec![ChatMessage::assistant(
+            None,
+            None,
+            vec![
+                ToolCall {
+                    id: "1".into(),
+                    name: "write".into(),
+                    arguments: json!({"file_path": "src/a.rs", "content": "x"}),
+                },
+                ToolCall {
+                    id: "2".into(),
+                    name: "edit".into(),
+                    arguments: json!({"file_path": "src/b.rs", "old_string": "a", "new_string": "b"}),
+                },
+                ToolCall {
+                    id: "3".into(),
+                    name: "fs_write".into(),
+                    arguments: json!({"path": "src/legacy_w.rs", "content": "x"}),
+                },
+                ToolCall {
+                    id: "4".into(),
+                    name: "fs_edit".into(),
+                    arguments: json!({"path": "src/legacy_e.rs", "old_str": "a", "new_str": "b"}),
+                },
+                ToolCall {
+                    id: "5".into(),
+                    name: "edit_file".into(),
+                    arguments: json!({"path": "src/legacy_ef.rs"}),
+                },
+                ToolCall {
+                    id: "6".into(),
+                    name: "apply_patch".into(),
+                    arguments: json!({
+                        "input": "*** Begin Patch\n*** Update File: src/patched.rs\n*** Move to: src/moved.rs\n*** Add File: src/added.rs\n+hi\n*** End Patch\n"
+                    }),
+                },
+                ToolCall {
+                    id: "7".into(),
+                    name: "apply_patch".into(),
+                    arguments: json!({
+                        "patch": "--- a/src/udiff.rs\n+++ b/src/udiff.rs\n@@ -1,1 +1,1 @@\n-a\n+b\n"
+                    }),
+                },
+            ],
+        )];
+        let touched = extract_touched_files(&messages);
+        for expected in [
+            "src/a.rs",
+            "src/b.rs",
+            "src/legacy_w.rs",
+            "src/legacy_e.rs",
+            "src/legacy_ef.rs",
+            "src/patched.rs",
+            "src/moved.rs",
+            "src/added.rs",
+            "src/udiff.rs",
+        ] {
+            assert!(
+                touched.iter().any(|p| p == expected),
+                "expected {expected} in {touched:?}"
+            );
+        }
     }
 }

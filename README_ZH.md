@@ -33,18 +33,20 @@ Node.js / Cordis 版本的 Agent Harness 单个进程即携带约 500–2,000 Mi
 - 通过 `dsh-rl fork` 或 `AsyncDshRlClient.fork(...)`，从任意已有 `session.v4.jsonl(.zstd)` 的指定 `seq` 瞬间分叉出 `K` 条并行轨迹。
 - 完整保留 DSH v4 血缘字段（`parentSession`、`isSeeded`、`inheritedEventCount`），便于在 `dsh-web` 中可视化对比不同 RL 分支。
 
-### 3. 完整内置工具与原生 Rust Tier A + Tier B 插件矩阵
+### 3. 1:1 对齐官方 DSH 0.4.0 工具名与原生 Rust Tier A + Tier B 插件矩阵
 
-- **内置工具（`rl-tools`）**：`bash`（前台 + 后台任务管理）、`job_output`、`job_list`、`job_kill`、`fs_read`、`fs_write`、`fs_edit`、`apply_patch`（多文件 Unified Diff）、`glob`、`grep`（gitignore 感知 + 二进制安全）、`todo`。
+所有面向模型的工具名与主参数 Schema 与官方 DSH 0.4.0 保持 1:1 对齐（无需重命名工具即可直接对 DSH 模型做 RL Rollout）：
+
+- **内置工具（`rl-tools`）**：`read`、`write`、`edit`、`apply_patch`（同时支持官方 DSH/Codex `*** Begin Patch` 与标准 Unified Diff）、`glob`、`grep`（gitignore 感知 + 二进制安全）、`bash`（前台 + 后台任务管理）、`job_output`、`job_list`、`job_kill`、`todo_write`。
 - **Tier A 核心插件（`rl-plugins::tier_a`）**：
   - `admission`：Shell 安全准入策略（拦截超长/无限 `sleep`、死循环轮询、Fork 炸弹、高危根路径破坏及自定义正则）。
   - `thrash_guard`：重复工具调用与连续报错死循环熔断（首次注入纠偏提示，持续空转触发 `LoopDetected` 提前止损）。
   - `spill_policy` + `micro_compact`：超大工具输出自动溢写至临时文件并保留头尾预览；滑动窗口轻量压缩旧工具输出且保护近期 KV-Cache。
-  - `compaction`：LLM 驱动的长上下文摘要压缩，保留活跃 `todo` 与修改文件清单，并在压力失败后自动退化为确定性裁剪。
+  - `compaction`：LLM 驱动的长上下文摘要压缩，保留活跃 `todo_write` 与修改文件清单，并在压力失败后自动退化为确定性裁剪。
   - `code_structure`：原生 Rust `tree-sitter` 7 语言 AST 大纲与符号检索（Rust / Python / TypeScript / TSX / JavaScript / Go / C / C++）。
   - `subagent`：进程内超轻量异步子代理（`subagent` / `wait_agent` / `list_agents` + `SubagentTurnGuard` 防止父轮次过早结束 + 递归深度限制）。
 - **Tier B 进阶插件（`rl-plugins::tier_b`）**：
-  - `ptc`（`run_code`）：会话级常驻 Python REPL，支持在 Python 中通过 `call_tool(name, args)` 回调任意 Rust 工具，并内置**工具调用期间免超时计时（Deadline Exemption）**。
+  - `ptc`（`run_code`）：会话级常驻 Python REPL，支持在 Python 中通过 `tools.<name>(...)`、`call_tool(name, args)` 回调任意 Rust 工具及 `inspect(*values)`，并内置**工具调用期间免超时计时（Deadline Exemption）**；可通过 `--no-hybrid-ptc` 或 Python `RolloutRequest(hybrid_ptc=False)` 独立关闭而不影响 `skill`/`mcp`/`goal`。
   - `skills`：递归扫描 `SKILL.md` Frontmatter，注入 `<available_skills>` 目录并通过 `skill` 工具按需加载正文。
   - `mcp`：异步 MCP（JSON-RPC 2.0）客户端，同时支持 **Stdio** 与 **Streamable-HTTP**（自动维护 `Mcp-Session-Id` 并兼容 SSE 帧）。
   - `goal`：无头版 `dsh-better-goal` 多轮目标驱动状态机（`goal` 工具 + `<active_goal>` 提示注入 + `GoalTurnGuard` 自动续推直至完成或达上限）。
@@ -72,6 +74,9 @@ export DSH_RL_MODEL="your-model-name"
   --prompt "定位并修复失败的单元测试，并用 cargo test 验证。" \
   --session-log ./rollouts/ep0.v4.jsonl.zstd \
   --verl-out ./rollouts/ep0.verl.json
+
+# 传 --no-hybrid-ptc 可单独关闭 `run_code`（保留 skills / MCP / goal）
+./target/release/dsh-rl run --no-hybrid-ptc --cwd /path/to/repo --prompt "..."
 ```
 
 ### 3. 批量并发与 GRPO 分叉

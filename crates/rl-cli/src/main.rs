@@ -80,6 +80,10 @@ struct SharedEndpointArgs {
     #[arg(long, default_value_t = false)]
     disable_tier_b: bool,
 
+    /// Disable Hybrid PTC (`run_code`) while keeping other Tier B plugins (skills, MCP, goal) enabled.
+    #[arg(long, default_value_t = false)]
+    no_hybrid_ptc: bool,
+
     /// Disable streaming SSE (use non-streaming completions).
     #[arg(long, default_value_t = false)]
     no_stream: bool,
@@ -365,6 +369,7 @@ async fn build_episode_runtime(
     backend: Arc<dyn ExecutionBackend>,
     enable_tier_a: bool,
     enable_tier_b: bool,
+    enable_hybrid_ptc: bool,
     skill_roots: Vec<PathBuf>,
     mcp_servers: Vec<McpServerConfig>,
     goal: Option<String>,
@@ -388,9 +393,12 @@ async fn build_episode_runtime(
     }
 
     let tier_b = if enable_tier_b {
-        let mut tb_cfg = TierBConfig::default();
+        let mut tb_cfg = TierBConfig {
+            enable_ptc: enable_hybrid_ptc,
+            mcp_servers,
+            ..Default::default()
+        };
         tb_cfg.skills.roots = skill_roots;
-        tb_cfg.mcp_servers = mcp_servers;
         tb_cfg.goal.initial_goal = goal;
         tb_cfg.goal.max_rounds = goal_max_rounds;
         Some(register_tier_b(&mut registry, registry_handle.clone(), tb_cfg).await?)
@@ -496,6 +504,8 @@ struct RpcRolloutParams {
     #[serde(default)]
     enable_tier_b: Option<bool>,
     #[serde(default)]
+    hybrid_ptc: Option<bool>,
+    #[serde(default)]
     goal: Option<String>,
     #[serde(default)]
     goal_max_rounds: Option<u32>,
@@ -566,6 +576,7 @@ async fn handle_rpc_request(
                     backend,
                     params.enable_tier_a.unwrap_or(!defaults.disable_tier_a),
                     params.enable_tier_b.unwrap_or(!defaults.disable_tier_b),
+                    params.hybrid_ptc.unwrap_or(!defaults.no_hybrid_ptc),
                     skill_roots,
                     default_mcp,
                     params.goal,
@@ -854,6 +865,7 @@ async fn main() -> Result<()> {
                 backend,
                 !endpoint.disable_tier_a,
                 !endpoint.disable_tier_b,
+                !endpoint.no_hybrid_ptc,
                 endpoint.skill_roots,
                 mcp_servers,
                 goal,
@@ -979,6 +991,7 @@ async fn main() -> Result<()> {
                         backend,
                         !ep.disable_tier_a,
                         !ep.disable_tier_b,
+                        !ep.no_hybrid_ptc,
                         ep.skill_roots.clone(),
                         mcp,
                         item.goal,
@@ -1092,6 +1105,7 @@ async fn main() -> Result<()> {
                         backend,
                         !ep.disable_tier_a,
                         !ep.disable_tier_b,
+                        !ep.no_hybrid_ptc,
                         ep.skill_roots.clone(),
                         mcp,
                         None,

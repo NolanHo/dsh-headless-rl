@@ -64,7 +64,37 @@ def call_tool(name, args=None):
         "metadata": resp.get("metadata"),
     }
 
-_NS = {"__name__": "__main__", "call_tool": call_tool}
+class _ToolsProxy:
+    def __getattr__(self, name):
+        if name.startswith("_"):
+            raise AttributeError(name)
+        def _invoke(args=None, **kwargs):
+            if args is not None and not isinstance(args, dict):
+                raise ValueError(f"tools.{name}(...) expects a dict positional arg or keyword args")
+            merged = dict(args) if args is not None else {}
+            merged.update(kwargs)
+            return call_tool(name, merged)
+        _invoke.__name__ = name
+        return _invoke
+
+    def __getitem__(self, name):
+        return self.__getattr__(name)
+
+tools = _ToolsProxy()
+
+def inspect(*values):
+    for val in values:
+        if isinstance(val, str):
+            print(val)
+        elif isinstance(val, (dict, list, tuple)):
+            try:
+                print(json.dumps(val, indent=2, ensure_ascii=False, default=str))
+            except Exception:
+                print(repr(val))
+        else:
+            print(repr(val))
+
+_NS = {"__name__": "__main__", "call_tool": call_tool, "tools": tools, "inspect": inspect}
 
 def _exec_cell(code):
     tree = ast.parse(code, "<run_code>", "exec")
@@ -93,6 +123,8 @@ for _raw in _PROTO_IN:
         _send({"op": "done", "stdout": "", "stderr": "", "result": None, "error": f"unknown op: {_msg.get('op')!r}"})
         continue
     _NS["call_tool"] = call_tool
+    _NS.setdefault("tools", tools)
+    _NS.setdefault("inspect", inspect)
     _out_buf = io.StringIO()
     _err_buf = io.StringIO()
     _result = None
@@ -403,8 +435,8 @@ impl Tool for PtcTool {
             description: concat!(
                 "Execute Python code inside a persistent per-session REPL. ",
                 "Variables and imports persist across calls. ",
-                "Use `call_tool(name, args)` from Python to invoke any other registered tool ",
-                "(the Python timeout clock pauses while `call_tool` runs). ",
+                "Invoke any other registered tool via `tools.<name>(...)` (kwargs or dict) or `call_tool(name, args)` ",
+                "(the Python timeout clock pauses while host tools run), and use `inspect(*values)` to display values. ",
                 "Pass `reset: true` to restart the Python interpreter cleanly."
             )
             .to_string(),
@@ -415,15 +447,21 @@ impl Tool for PtcTool {
                         "type": "string",
                         "description": "Python code to execute in the persistent REPL."
                     },
+                    "description": {
+                        "type": "string",
+                        "description": "Optional short summary of what this program does."
+                    },
+                    "timeoutMs": {
+                        "type": "integer",
+                        "minimum": 50,
+                        "description": "Optional per-call Python execution timeout override in milliseconds."
+                    },
                     "reset": {
                         "type": "boolean",
                         "description": "If true, terminate and restart the session Python interpreter before running `code`."
-                    },
-                    "timeout_ms": {
-                        "type": "integer",
-                        "description": "Optional per-call Python execution timeout override in milliseconds."
                     }
-                }
+                },
+                "required": ["code"]
             }),
         }
     }
@@ -436,7 +474,8 @@ impl Tool for PtcTool {
             .unwrap_or("")
             .to_string();
         let timeout_ms = args
-            .get("timeout_ms")
+            .get("timeoutMs")
+            .or_else(|| args.get("timeout_ms"))
             .and_then(|v| v.as_u64())
             .map(|ms| ms.min(self.config.timeout_ms))
             .unwrap_or(self.config.timeout_ms)
@@ -835,6 +874,22 @@ mod tests {
             .unwrap();
         assert!(!rec_res.is_error);
         assert_eq!(rec_res.content.trim(), "True");
+
+        // DSH-style `tools.<name>(...)` proxy (kwargs + dict) and `inspect(...)` helper + `timeoutMs` + `description`.
+        let proxy_res = ptc
+            .execute(
+                &ctx,
+                json!({
+                    "description": "Add numbers using tools proxy",
+                    "timeoutMs": 350,
+                    "code": "r1 = tools.mock_add(a=10, b=32)\nr2 = tools.mock_add({'a': 5, 'b': 6})\ninspect({'r1': r1['content'], 'r2': r2['content']})"
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(!proxy_res.is_error, "proxy error: {}", proxy_res.content);
+        assert!(proxy_res.content.contains("\"r1\": \"42\""));
+        assert!(proxy_res.content.contains("\"r2\": \"11\""));
 
         ptc.shutdown_all().await;
     }

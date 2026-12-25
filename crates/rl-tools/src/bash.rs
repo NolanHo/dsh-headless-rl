@@ -21,6 +21,7 @@ use tokio::sync::{Notify, oneshot};
 use crate::fs::resolve_path;
 
 const DEFAULT_TIMEOUT_MS: u64 = 120_000;
+const DEFAULT_JOB_WAIT_TIMEOUT_MS: u64 = 30_000;
 const DEFAULT_MAX_OUTPUT_BYTES: usize = 256 * 1024;
 const MAX_JOB_STREAM_BYTES: usize = 2 * 1024 * 1024;
 
@@ -458,7 +459,7 @@ impl Tool for BashTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "bash".to_string(),
-            description: "Execute a bash command in the workspace. Set background=true to run long-lived commands asynchronously and inspect them with job_output / job_list / job_kill.".to_string(),
+            description: "Execute a bash command in the workspace. Set run_in_background=true to run long-lived commands asynchronously and inspect them with job_output / job_list / job_kill.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -466,7 +467,7 @@ impl Tool for BashTool {
                         "type": "string",
                         "description": "Shell command to execute via `bash -lc`."
                     },
-                    "cwd": {
+                    "workdir": {
                         "type": "string",
                         "description": "Optional working directory (relative to workspace cwd or absolute)."
                     },
@@ -475,7 +476,7 @@ impl Tool for BashTool {
                         "minimum": 100,
                         "description": "Timeout in milliseconds for foreground execution (default 120000)."
                     },
-                    "background": {
+                    "run_in_background": {
                         "type": "boolean",
                         "description": "When true, spawn as a managed background job and return its job_id immediately."
                     }
@@ -493,7 +494,11 @@ impl Tool for BashTool {
             return Ok(tool_error("bash", "Parameter `command` must not be empty."));
         }
 
-        let cwd = match args.get("cwd").and_then(|v| v.as_str()) {
+        let cwd = match args
+            .get("workdir")
+            .or_else(|| args.get("cwd"))
+            .and_then(|v| v.as_str())
+        {
             Some(raw) => resolve_path(&ctx.cwd, raw),
             None => ctx.cwd.clone(),
         };
@@ -502,7 +507,8 @@ impl Tool for BashTool {
             .and_then(|v| v.as_u64())
             .unwrap_or(DEFAULT_TIMEOUT_MS);
         let background = args
-            .get("background")
+            .get("run_in_background")
+            .or_else(|| args.get("background"))
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
 
@@ -601,17 +607,21 @@ impl Tool for JobOutputTool {
                 "properties": {
                     "job_id": {
                         "type": "string",
-                        "description": "Background job identifier returned by `bash` with `background: true`."
+                        "description": "Background job identifier returned by `bash` with `run_in_background: true`."
+                    },
+                    "wait": {
+                        "type": "boolean",
+                        "description": "When true, wait for the job to exit (up to `timeout_ms`, default 30000ms) before reading output."
+                    },
+                    "timeout_ms": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Optional milliseconds to wait for the job to exit before reading output (default 30000 when `wait: true`)."
                     },
                     "tail_lines": {
                         "type": "integer",
                         "minimum": 1,
                         "description": "Optional number of trailing lines to return instead of incremental output since the last read."
-                    },
-                    "wait_ms": {
-                        "type": "integer",
-                        "minimum": 0,
-                        "description": "Optional milliseconds to wait for the job to exit before reading output."
                     }
                 },
                 "required": ["job_id"]
@@ -627,7 +637,16 @@ impl Tool for JobOutputTool {
             .get("tail_lines")
             .and_then(|v| v.as_u64())
             .map(|n| n as usize);
-        let wait_ms = args.get("wait_ms").and_then(|v| v.as_u64());
+        let wait_flag = args.get("wait").and_then(|v| v.as_bool());
+        let explicit_wait_ms = args
+            .get("timeout_ms")
+            .or_else(|| args.get("wait_ms"))
+            .and_then(|v| v.as_u64());
+        let wait_ms = match wait_flag {
+            Some(false) => None,
+            Some(true) => Some(explicit_wait_ms.unwrap_or(DEFAULT_JOB_WAIT_TIMEOUT_MS)),
+            None => explicit_wait_ms,
+        };
 
         let Some(snap) = self.jobs.read_output(job_id, tail_lines, wait_ms).await else {
             return Ok(tool_error(
@@ -766,6 +785,10 @@ impl Tool for JobKillTool {
                     "job_id": {
                         "type": "string",
                         "description": "Background job identifier to kill."
+                    },
+                    "reason": {
+                        "type": "string",
+                        "description": "Optional reason for terminating the background job."
                     }
                 },
                 "required": ["job_id"]
@@ -777,25 +800,46 @@ impl Tool for JobKillTool {
         let Some(job_id) = args.get("job_id").and_then(|v| v.as_str()) else {
             return Ok(tool_error("job_kill", "Missing required string parameter `job_id`."));
         };
+        let reason = args
+            .get("reason")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
 
         match self.jobs.kill(job_id).await {
             None => Ok(tool_error(
                 "job_kill",
                 &format!("Unknown background job: {job_id}"),
             )),
-            Some(true) => Ok(ToolResult {
-                call_id: String::new(),
-                name: "job_kill".to_string(),
-                content: format!("Killed background job {job_id}."),
-                is_error: false,
-                metadata: Some(json!({ "job_id": job_id, "status": "exited", "killed": true })),
-            }),
+            Some(true) => {
+                let content = match reason {
+                    Some(r) => format!("Killed background job {job_id} (reason: {r})."),
+                    None => format!("Killed background job {job_id}."),
+                };
+                Ok(ToolResult {
+                    call_id: String::new(),
+                    name: "job_kill".to_string(),
+                    content,
+                    is_error: false,
+                    metadata: Some(json!({
+                        "job_id": job_id,
+                        "status": "exited",
+                        "killed": true,
+                        "reason": reason,
+                    })),
+                })
+            }
             Some(false) => Ok(ToolResult {
                 call_id: String::new(),
                 name: "job_kill".to_string(),
                 content: format!("Background job {job_id} had already exited."),
                 is_error: false,
-                metadata: Some(json!({ "job_id": job_id, "status": "exited", "killed": false })),
+                metadata: Some(json!({
+                    "job_id": job_id,
+                    "status": "exited",
+                    "killed": false,
+                    "reason": reason,
+                })),
             }),
         }
     }

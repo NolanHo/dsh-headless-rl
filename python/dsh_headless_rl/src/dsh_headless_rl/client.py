@@ -42,6 +42,7 @@ class RolloutRequest:
     return_token_ids: bool = True
     enable_tier_a: bool = True
     enable_tier_b: bool = True
+    hybrid_ptc: bool = True
     goal: str | None = None
     goal_max_rounds: int = 8
     skill_roots: list[str] = field(default_factory=list)
@@ -63,6 +64,7 @@ class RolloutRequest:
             "return_token_ids": self.return_token_ids,
             "enable_tier_a": self.enable_tier_a,
             "enable_tier_b": self.enable_tier_b,
+            "hybrid_ptc": self.hybrid_ptc,
             "goal_max_rounds": self.goal_max_rounds,
         }
         for key in (

@@ -33,13 +33,15 @@ Standard Node.js / Cordis agent harnesses carry a heavy V8 + module-graph baseli
 - Fork `K` parallel rollout branches from **any** `seq` in an existing `session.v4.jsonl(.zstd)` log via `dsh-rl fork` or `AsyncDshRlClient.fork(...)`.
 - Preserves exact DSH v4 lineage metadata (`parentSession`, `isSeeded`, `inheritedEventCount`) so every RL branch can be opened and inspected directly in `dsh-web`.
 
-### 3. Complete Built-in Tools & Native Rust Tier A + Tier B Plugins
+### 3. Official DSH 0.4.0 Tool-Name Parity & Native Rust Tier A + Tier B Plugins
 
-| Layer | Modules |
+All model-facing tool names and primary parameter schemas match official DSH 0.4.0 1:1 (so models trained on DSH run RL rollouts without renaming tools):
+
+| Layer | Modules & Tool Names |
 | --- | --- |
-| **Built-in Tools (`rl-tools`)** | `bash` (foreground + managed background jobs), `job_output`, `job_list`, `job_kill`, `fs_read`, `fs_write`, `fs_edit`, `apply_patch` (multi-file unified diff), `glob` (`ignore` + `globset`), `grep` (`grep-regex` + `grep-searcher`), `todo` |
-| **Tier A Plugins (`rl-plugins::tier_a`)** | `admission` (shell policy blocking long/infinite sleeps, polling loops, fork bombs, destructive root ops), `thrash_guard` (repetitive-call & error-loop breaker with nudge → `LoopDetected` stop), `spill_policy` + `micro_compact` (oversized tool spill-to-file + KV-cache-safe sliding-window stubbing), `compaction` (LLM context compaction preserving active todos & touched files with deterministic fallback), `code_structure` (native `tree-sitter` AST outline & symbol search for Rust, Python, TypeScript/TSX, JavaScript, Go, C, C++), `subagent` (in-process async child agents `subagent`/`wait_agent`/`list_agents` + `SubagentTurnGuard` + max delegation depth) |
-| **Tier B Plugins (`rl-plugins::tier_b`)** | `ptc` (`run_code` persistent Python REPL exposing `call_tool(name, args)` to Rust tools with **deadline exemption** pausing timeout while host tools run), `skills` (`SKILL.md` frontmatter scanner + `<available_skills>` prompt catalog + `skill` loader), `mcp` (async JSON-RPC 2.0 Stdio & Streamable-HTTP client with `Mcp-Session-Id` + SSE support), `goal` (`goal` tool + `<active_goal>` prompt + `GoalTurnGuard` multi-round driver) |
+| **Built-in Tools (`rl-tools`)** | `read`, `write`, `edit`, `apply_patch` (DSH/Codex `*** Begin Patch` + unified diff), `glob` (`ignore` + `globset`), `grep` (`grep-regex` + `grep-searcher`), `bash` (foreground + managed background jobs), `job_output`, `job_list`, `job_kill`, `todo_write` |
+| **Tier A Plugins (`rl-plugins::tier_a`)** | `admission` (shell policy blocking long/infinite sleeps, polling loops, fork bombs, destructive root ops), `thrash_guard` (repetitive-call & error-loop breaker with nudge → `LoopDetected` stop), `spill_policy` + `micro_compact` (oversized tool spill-to-file + KV-cache-safe sliding-window stubbing), `compaction` (LLM context compaction preserving active todos & touched files with deterministic fallback), `code_structure` (native `tree-sitter` AST outline & symbol search for Rust, Python, TypeScript/TSX, JavaScript, Go, C, C++), `subagent` (`subagent`, `wait_agent`, `list_agents` + `SubagentTurnGuard` + max delegation depth) |
+| **Tier B Plugins (`rl-plugins::tier_b`)** | `ptc` (`run_code` persistent Python REPL exposing `tools.<name>(...)`, `call_tool(name, args)`, and `inspect(*values)` with **deadline exemption** pausing timeout while host tools run; toggle off independently via `--no-hybrid-ptc` or `hybrid_ptc=False`), `skills` (`SKILL.md` frontmatter scanner + `<available_skills>` prompt catalog + `skill` loader), `mcp` (async JSON-RPC 2.0 Stdio & Streamable-HTTP client with `Mcp-Session-Id` + SSE support), `goal` (`goal` tool + `<active_goal>` prompt + `GoalTurnGuard` multi-round driver) |
 | **Execution Backends (`rl-sandbox`)** | `local` (POSIX bounded capture & hard timeout kill), `docker:<container>`, `exec-agent:<uds-path>` (`dsh-exec-agent` NDJSON-over-Unix-socket sidecar) |
 
 ---
@@ -83,6 +85,9 @@ export DSH_RL_MODEL="your-model-name"
   --prompt "Find and fix the failing unit test, then verify with cargo test." \
   --session-log ./rollouts/ep0.v4.jsonl.zstd \
   --verl-out ./rollouts/ep0.verl.json
+
+# Pass --no-hybrid-ptc to disable `run_code` while keeping skills / MCP / goal enabled
+./target/release/dsh-rl run --no-hybrid-ptc --cwd /path/to/repo --prompt "..."
 ```
 
 ### 3. Batch Rollouts & Deterministic GRPO Forking
