@@ -25,8 +25,31 @@ jobs:
       - name: Build release binary
         run: cargo build --release --bin dsh-rl
 
+  static-musl:
+    name: Static musl binary (x86_64-unknown-linux-musl)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install musl-tools
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+      - name: Build pure-static musl binary
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: cargo build --release --target x86_64-unknown-linux-musl --bin dsh-rl
+      - name: Verify pure static linkage & catalog
+        run: |
+          file target/x86_64-unknown-linux-musl/release/dsh-rl
+          ! ldd target/x86_64-unknown-linux-musl/release/dsh-rl 2>&1 | grep -q 'libc\.so'
+          ./target/x86_64-unknown-linux-musl/release/dsh-rl plugins --json | python3 -c "import json,sys; d=json.load(sys.stdin); assert len(d)==23, len(d)"
+
   python-bridge:
-    name: Python Verl/Mint bridge tests
+    name: Python Verl/Mint bridge & fault-injection tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -37,8 +60,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build dsh-rl binary
         run: cargo build --bin dsh-rl
-      - name: Run Python bridge tests
+      - name: Run Python bridge & fault-injection tests
         env:
           DSH_RL_BIN: ${{ github.workspace }}/target/debug/dsh-rl
           PYTHONPATH: ${{ github.workspace }}/python/dsh_headless_rl/src
-        run: python3 -m unittest discover -s python/dsh_headless_rl/tests -v
+        run: python3 -W error::ResourceWarning -m unittest discover -s python/dsh_headless_rl/tests -v

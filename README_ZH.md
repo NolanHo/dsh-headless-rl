@@ -33,48 +33,45 @@ Node.js / Cordis 版本的 Agent Harness 单个进程即携带约 500–2,000 Mi
 - 通过 `dsh-rl fork` 或 `AsyncDshRlClient.fork(...)`，从任意已有 `session.v4.jsonl(.zstd)` 的指定 `seq` 瞬间分叉出 `K` 条并行轨迹。
 - 完整保留 DSH v4 血缘字段（`parentSession`、`isSeeded`、`inheritedEventCount`），便于在 `dsh-web` 中可视化对比不同 RL 分支。
 
-### 3. 1:1 对齐官方 DSH 0.4.0 工具名与原生 Rust Tier A + Tier B 插件矩阵
+### 3. 1:1 对齐官方 DSH 0.4.0 工具名、原生 Tier A/B 与纯 Rust SoL-Pi 四件套
 
-所有面向模型的工具名与主参数 Schema 与官方 DSH 0.4.0 保持 1:1 对齐（无需重命名工具即可直接对 DSH 模型做 RL Rollout）：
+所有面向模型的工具名与主参数 Schema 与官方 DSH 0.4.0 保持 1:1 对齐，同时将 SoL-Pi 效率四件套与 Kagari RL 纪律完整纯 Rust 化（**零 Node.js / 外部运行时依赖**）：
 
-- **内置工具（`rl-tools`）**：`read`、`write`、`edit`、`apply_patch`（同时支持官方 DSH/Codex `*** Begin Patch` 与标准 Unified Diff）、`glob`、`grep`（gitignore 感知 + 二进制安全）、`bash`（前台 + 后台任务管理）、`job_output`、`job_list`、`job_kill`、`todo_write`。
-- **Tier A 核心插件（`rl-plugins::tier_a`）**：
-  - `admission`：Shell 安全准入策略（拦截超长/无限 `sleep`、死循环轮询、Fork 炸弹、高危根路径破坏及自定义正则）。
-  - `thrash_guard`：重复工具调用与连续报错死循环熔断（首次注入纠偏提示，持续空转触发 `LoopDetected` 提前止损）。
-  - `spill_policy` + `micro_compact`：超大工具输出自动溢写至临时文件并保留头尾预览；滑动窗口轻量压缩旧工具输出且保护近期 KV-Cache。
-  - `compaction`：LLM 驱动的长上下文摘要压缩，保留活跃 `todo_write` 与修改文件清单，并在压力失败后自动退化为确定性裁剪。
-  - `code_structure`：原生 Rust `tree-sitter` 7 语言 AST 大纲与符号检索（Rust / Python / TypeScript / TSX / JavaScript / Go / C / C++）。
-  - `subagent`：进程内超轻量异步子代理（`subagent` / `wait_agent` / `list_agents` + `SubagentTurnGuard` 防止父轮次过早结束 + 递归深度限制）。
-- **Tier B 进阶插件（`rl-plugins::tier_b`）**：
-  - `ptc`（`run_code`）：会话级常驻 Python REPL，支持在 Python 中通过 `tools.<name>(...)`、`call_tool(name, args)` 回调任意 Rust 工具及 `inspect(*values)`，并内置**工具调用期间免超时计时（Deadline Exemption）**；可通过 `--no-hybrid-ptc` 或 Python `RolloutRequest(hybrid_ptc=False)` 独立关闭而不影响 `skill`/`mcp`/`goal`。
-  - `skills`：递归扫描 `SKILL.md` Frontmatter，注入 `<available_skills>` 目录并通过 `skill` 工具按需加载正文。
-  - `mcp`：异步 MCP（JSON-RPC 2.0）客户端，同时支持 **Stdio** 与 **Streamable-HTTP**（自动维护 `Mcp-Session-Id` 并兼容 SSE 帧）。
-  - `goal`：无头版 `dsh-better-goal` 多轮目标驱动状态机（`goal` 工具 + `<active_goal>` 提示注入 + `GoalTurnGuard` 自动续推直至完成或达上限）。
-- **可插拔执行后端（`rl-sandbox`）**：`local`、`docker:<container>`、`exec-agent:<uds-path>`（兼容 `dsh-exec-agent` UDS 协议）。
+- **内置工具（`rl-tools`）**：`read`、`write`、`edit`、`apply_patch`（DSH/Codex + Unified Diff）、`glob`、`grep`、`bash`、`job_output`、`job_list`、`job_kill`、`todo_write`。
+- **Tier A 核心插件（`rl-plugins::tier_a`）**：`admission`（命令位 `nohup`/`disown`/`setsid`、`pkill`/`killall`、长 `sleep`/轮询、Fork 炸弹、高危根路径破坏，以及可选 `--closed-book-mode` 与 `--strict-rl-hygiene`）、`thrash_guard`、`spill_policy`、`micro_compact`、`compaction`（按 `--context-window` 比例或显式阈值触发，支持 `economic_compact` 门控）、`code_structure`（7 语言原生 `tree-sitter` AST）、`subagent`。
+- **Tier B 进阶插件（`rl-plugins::tier_b`）**：`ptc`（`run_code` 常驻 Python REPL + 回调工具免超时计时，支持 `--no-hybrid-ptc` 独立开关）、`skills`、`mcp`、`goal`。
+- **SoL-Pi 四件套 + Kagari RL（`rl-plugins::sol_pi`）**：
+  - `action_fusion`（`edit_and_run`）：文件修改 + 验证命令融合，含 canonical realpath 串行队列、写后 SHA-256 防并发篡改与 `admission` 准入校验。
+  - `observation_pack`（`obs_recall`）：内容寻址 `O_NOFOLLOW` 归档、跨调用去重、延迟替换保 KV-Cache 与 UTF-8 安全分页召回。
+  - `evidence_reducer`：零 LLM 默认确定性归约，严格 4 门 fail-open 校验生成逐字引用回执 `kagari_evidence_receipt_v1`（命中密钥自动跳过）。
+  - `economic_compact`：基于 KV-Cache 写/读成本比与剩余步数 `E[R]` 的动态压缩门控，贴近窗口红线时无条件触发 `window_override`。
+  - `kagari_constitution`（<4 KiB 精简 RL 宪法）与 `verify_edits`（未验证代码修改一次性提醒 TurnGuard）。
+- **可插拔执行后端（`rl-sandbox`）**：`local`（进程组清理，推荐在容器内直接运行 musl 静态二进制）、`docker:<container>`（含防宿主机越狱校验）、`exec-agent:<uds-path>`。
 
-### 4. 单插件粒度消融开关与自包含打包
+### 4. 单插件粒度消融开关、平台级容错与纯静态 Musl 打包
 
-全部 **17 个模块**（6 组内置工具 + 7 个 Tier A 插件 + 4 个 Tier B 插件）均支持通过 CLI、JSON 配置文件、batch JSONL、RPC 或 Python `RolloutRequest` 独立卸载或开启，无需重启守护进程，也无需依赖任何外部仓库；传入未知插件名会立即显式报错。
+全部 **23 个模块**（6 组内置工具 + 7 个 Tier A + 4 个 Tier B + 6 个 SoL-Pi / Kagari RL 模块）均支持通过 CLI、JSON 配置、batch JSONL、RPC 或 Python `RolloutRequest` 独立卸载或开启；传入未知插件名立即显式报错。
 
-- 查看全部 17 个插件清单：`./target/release/dsh-rl plugins`（或 `--json` / `client.list_plugins()`）。
-- 声明式消融配置模板：[ablation.example.json](./ablation.example.json)。
-- 自包含打包指南与完整 17 插件消融表：[MANIFEST.md](./MANIFEST.md)。
+- **纯静态 musl 容器通吃二进制**：`make release-musl` 生成零 `libc.so` 依赖的 `x86_64-unknown-linux-musl` 单文件，直接挂载进 Ubuntu 18.04–24.04 / Debian / Alpine 镜像以 `--backend local` 运行。
+- **生产分布式沙箱平台能力**：全入口统一支持 `--top-logprobs`、`--reasoning-effort`、`--extra-body <JSON|@file>`、`--context-window`、`--upstream-wait-budget-sec`（默认 `3600s`、4xx fail-fast、5xx/429 指数退避 + `Retry-After` 且重试等待不扣减活跃 `max_wall_ms`）、RFC1918 私网/Docker 网关自动免代理（`--no-proxy`）、`SIGTERM`/`SIGINT` 优雅落盘并清理全部子进程组。
+- 查看全部 23 个插件清单：`./target/release/dsh-rl plugins`（或 `--json` / `client.list_plugins()`）。
+- 声明式模板：[ablation.example.json](./ablation.example.json) ｜ 完整自包含清单：[MANIFEST.md](./MANIFEST.md)。
 
 ```bash
-# Leave-one-out 消融：仅卸载 subagent 与 code_structure
-./target/release/dsh-rl run --disable-plugin subagent,code_structure --cwd . --prompt "..."
+# Leave-one-out 消融：仅卸载 action_fusion 与 subagent
+./target/release/dsh-rl run --disable-plugin action_fusion,subagent --cwd . --prompt "..."
 
-# Additive 消融：先关闭全部 Tier A + B，再仅开启 admission 与 ptc
+# Additive 消融：关闭全部 Tier A + B + SoL-Pi 后仅开启 admission + ptc + action_fusion
 ./target/release/dsh-rl run \
-  --disable-tier-a --disable-tier-b \
-  --enable-plugin admission,ptc \
+  --disable-tier-a --disable-tier-b --disable-sol-pi \
+  --enable-plugin admission,ptc,action_fusion \
   --cwd . --prompt "..."
 
 # 使用声明式 JSON 配置文件
 ./target/release/dsh-rl run --plugins-config ./ablation.example.json --cwd . --prompt "..."
 ```
 
-每条输出的轨迹都会自动写入 `metadata.ablation = { "active_plugins": [...], "disabled_plugins": [...] }`，便于实验归因与自动跑分汇总。
+每条输出的轨迹都会自动写入 `metadata.ablation` 与 `metadata.efficiency_ledger`，便于消融归因与效率统计。
 
 ---
 

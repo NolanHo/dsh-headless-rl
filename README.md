@@ -33,40 +33,42 @@ Standard Node.js / Cordis agent harnesses carry a heavy V8 + module-graph baseli
 - Fork `K` parallel rollout branches from **any** `seq` in an existing `session.v4.jsonl(.zstd)` log via `dsh-rl fork` or `AsyncDshRlClient.fork(...)`.
 - Preserves exact DSH v4 lineage metadata (`parentSession`, `isSeeded`, `inheritedEventCount`) so every RL branch can be opened and inspected directly in `dsh-web`.
 
-### 3. Official DSH 0.4.0 Tool-Name Parity & Native Rust Tier A + Tier B Plugins
+### 3. Official DSH 0.4.0 Tool-Name Parity, Tier A + Tier B & Pure-Rust SoL-Pi Four-Piece Suite
 
-All model-facing tool names and primary parameter schemas match official DSH 0.4.0 1:1 (so models trained on DSH run RL rollouts without renaming tools):
+All model-facing tool names and primary parameter schemas match official DSH 0.4.0 1:1 (so models trained on DSH run RL rollouts without renaming tools), and all SoL-Pi efficiency plugins run natively in Rust with **zero Node.js or external runtime dependencies**:
 
 | Layer | Modules & Tool Names |
 | --- | --- |
 | **Built-in Tools (`rl-tools`)** | `read`, `write`, `edit`, `apply_patch` (DSH/Codex `*** Begin Patch` + unified diff), `glob` (`ignore` + `globset`), `grep` (`grep-regex` + `grep-searcher`), `bash` (foreground + managed background jobs), `job_output`, `job_list`, `job_kill`, `todo_write` |
-| **Tier A Plugins (`rl-plugins::tier_a`)** | `admission` (shell policy blocking long/infinite sleeps, polling loops, fork bombs, destructive root ops), `thrash_guard` (repetitive-call & error-loop breaker with nudge → `LoopDetected` stop), `spill_policy` + `micro_compact` (oversized tool spill-to-file + KV-cache-safe sliding-window stubbing), `compaction` (LLM context compaction preserving active todos & touched files with deterministic fallback), `code_structure` (native `tree-sitter` AST outline & symbol search for Rust, Python, TypeScript/TSX, JavaScript, Go, C, C++), `subagent` (`subagent`, `wait_agent`, `list_agents` + `SubagentTurnGuard` + max delegation depth) |
-| **Tier B Plugins (`rl-plugins::tier_b`)** | `ptc` (`run_code` persistent Python REPL exposing `tools.<name>(...)`, `call_tool(name, args)`, and `inspect(*values)` with **deadline exemption** pausing timeout while host tools run; toggle off independently via `--no-hybrid-ptc` or `hybrid_ptc=False`), `skills` (`SKILL.md` frontmatter scanner + `<available_skills>` prompt catalog + `skill` loader), `mcp` (async JSON-RPC 2.0 Stdio & Streamable-HTTP client with `Mcp-Session-Id` + SSE support), `goal` (`goal` tool + `<active_goal>` prompt + `GoalTurnGuard` multi-round driver) |
-| **Execution Backends (`rl-sandbox`)** | `local` (POSIX bounded capture & hard timeout kill), `docker:<container>`, `exec-agent:<uds-path>` (`dsh-exec-agent` NDJSON-over-Unix-socket sidecar) |
+| **Tier A Plugins (`rl-plugins::tier_a`)** | `admission` (shell policy blocking sleeps, polling loops, command-position `nohup`/`disown`/`setsid`, `pkill`/`killall`, fork bombs, root wipes, optional `--closed-book-mode` & `--strict-rl-hygiene`), `thrash_guard` (repetitive-call & error-loop breaker), `spill_policy` + `micro_compact`, `compaction` (context-window ratio or explicit trigger with deterministic fallback), `code_structure` (native `tree-sitter` AST outline & symbol search for 7 languages), `subagent` (`subagent`, `wait_agent`, `list_agents` + `SubagentTurnGuard`) |
+| **Tier B Plugins (`rl-plugins::tier_b`)** | `ptc` (`run_code` persistent Python REPL exposing `tools.<name>(...)`, `call_tool(name, args)`, and `inspect(*values)` with deadline exemption; toggle off independently via `--no-hybrid-ptc` or `hybrid_ptc=False`), `skills` (`SKILL.md` scanner + `skill` loader), `mcp` (async JSON-RPC 2.0 Stdio & Streamable-HTTP), `goal` (`goal` tool + `GoalTurnGuard`) |
+| **SoL-Pi & Kagari RL (`rl-plugins::sol_pi`)** | `action_fusion` (`edit_and_run` fused mutation + validation with canonical realpath serialization, SHA-256 concurrent-edit guard, and admission enforcement), `observation_pack` (`obs_recall` + `O_NOFOLLOW` content-addressed archive, dedup, delayed KV-cache-safe packing), `evidence_reducer` (fail-open verbatim-quote `kagari_evidence_receipt_v1` reduction), `economic_compact` (KV-cache economics compaction gate with window-protection override), `kagari_constitution` (<4 KiB RL prompt section), `verify_edits` (one-shot verification-first turn guard) |
+| **Execution Backends (`rl-sandbox`)** | `local` (POSIX process-group kill & bounded capture — recommended inside containers with static musl binary), `docker:<container>` (containerized exec/read/write with host-FS breakout guardrail), `exec-agent:<uds-path>` |
 
-### 4. Per-Plugin Ablation & Self-Contained Packaging
+### 4. Per-Plugin Ablation, Platform Resilience & Static Musl Packaging
 
-Every built-in tool group, Tier A plugin, and Tier B plugin (**17 modules total**) can be unloaded or enabled independently at the CLI, JSON config, batch JSONL, RPC, or Python `RolloutRequest` level — without restarting the daemon or modifying code. Unknown plugin IDs fail loud.
+Every built-in tool group, Tier A plugin, Tier B plugin, and SoL-Pi / Kagari RL module (**23 modules total**) can be unloaded or enabled independently at the CLI, JSON config, batch JSONL, RPC, or Python `RolloutRequest` level — without restarting the daemon or modifying code. Unknown plugin IDs fail loud.
 
-- Inspect the full 17-plugin catalog: `./target/release/dsh-rl plugins` (or `--json` / `client.list_plugins()`).
-- Declarative config template: [ablation.example.json](./ablation.example.json).
-- Self-contained packaging & full 17-plugin ablation table: [MANIFEST.md](./MANIFEST.md).
+- **Pure-static container binary**: `make release-musl` produces a zero-glibc `x86_64-unknown-linux-musl` binary runnable on Ubuntu 18.04–24.04, Debian, and Alpine.
+- **Production RL platform contract**: `--top-logprobs`, `--reasoning-effort`, `--extra-body <JSON|@file>`, `--context-window`, `--upstream-wait-budget-sec` (default `3600s` with `Retry-After` + 4xx fail-fast, excluded from active `max_wall_ms`), automatic RFC1918/loopback proxy bypass (`--no-proxy`), and `SIGTERM`/`SIGINT` graceful flush + child process-group cleanup.
+- Inspect the full 23-plugin catalog: `./target/release/dsh-rl plugins` (or `--json` / `client.list_plugins()`).
+- Declarative config template: [ablation.example.json](./ablation.example.json) | Full manifest: [MANIFEST.md](./MANIFEST.md).
 
 ```bash
-# Leave-one-out ablation: disable subagent and code_structure only
-./target/release/dsh-rl run --disable-plugin subagent,code_structure --cwd . --prompt "..."
+# Leave-one-out ablation: disable action_fusion and subagent only
+./target/release/dsh-rl run --disable-plugin action_fusion,subagent --cwd . --prompt "..."
 
-# Additive ablation: disable all Tier A + B, then enable ONLY admission + ptc
+# Additive ablation: disable Tier A + B + SoL-Pi, then enable ONLY admission + ptc + action_fusion
 ./target/release/dsh-rl run \
-  --disable-tier-a --disable-tier-b \
-  --enable-plugin admission,ptc \
+  --disable-tier-a --disable-tier-b --disable-sol-pi \
+  --enable-plugin admission,ptc,action_fusion \
   --cwd . --prompt "..."
 
 # Declarative JSON config
 ./target/release/dsh-rl run --plugins-config ./ablation.example.json --cwd . --prompt "..."
 ```
 
-Every emitted trajectory records `metadata.ablation = { "active_plugins": [...], "disabled_plugins": [...] }` for reproducible experiment tracking.
+Every emitted trajectory records both `metadata.ablation` and `metadata.efficiency_ledger` for reproducible experiment tracking.
 
 ---
 

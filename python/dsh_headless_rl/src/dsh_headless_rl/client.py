@@ -39,10 +39,18 @@ class RolloutRequest:
     max_total_tokens: int = 1_000_000
     stream: bool = True
     logprobs: bool = True
+    top_logprobs: int | None = None
     return_token_ids: bool = True
+    reasoning_effort: str | None = None
+    context_window: int | None = None
+    compaction_trigger_tokens: int | None = None
+    clear_thinking_on_new_turn: bool | None = None
     enable_tier_a: bool = True
     enable_tier_b: bool = True
+    enable_sol_pi: bool = True
     hybrid_ptc: bool = True
+    closed_book_mode: bool | None = None
+    strict_rl_hygiene: bool | None = None
     plugins: dict[str, bool] = field(default_factory=dict)
     disable_plugins: list[str] = field(default_factory=list)
     enable_plugins: list[str] = field(default_factory=list)
@@ -67,6 +75,7 @@ class RolloutRequest:
             "return_token_ids": self.return_token_ids,
             "enable_tier_a": self.enable_tier_a,
             "enable_tier_b": self.enable_tier_b,
+            "enable_sol_pi": self.enable_sol_pi,
             "hybrid_ptc": self.hybrid_ptc,
             "goal_max_rounds": self.goal_max_rounds,
         }
@@ -79,6 +88,13 @@ class RolloutRequest:
             "system_prompt",
             "top_p",
             "seed",
+            "top_logprobs",
+            "reasoning_effort",
+            "context_window",
+            "compaction_trigger_tokens",
+            "clear_thinking_on_new_turn",
+            "closed_book_mode",
+            "strict_rl_hygiene",
             "goal",
         ):
             val = getattr(self, key)

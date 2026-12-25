@@ -40,6 +40,11 @@ pub struct ExecOutput {
 #[async_trait]
 pub trait ExecutionBackend: Send + Sync {
     fn name(&self) -> &str;
+    /// Returns `true` when this backend executes inside a separate remote/container
+    /// filesystem rather than the current process's local filesystem.
+    fn is_remote_isolated(&self) -> bool {
+        false
+    }
     async fn exec(&self, req: ExecRequest) -> Result<ExecOutput>;
     async fn read_file(&self, path: &Path) -> Result<Vec<u8>> {
         tokio::fs::read(path)
@@ -76,6 +81,10 @@ impl ExecutionBackend for LocalBackend {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        #[cfg(unix)]
+        {
+            cmd.process_group(0);
+        }
         for (k, v) in &req.env {
             cmd.env(k, v);
         }
@@ -83,6 +92,8 @@ impl ExecutionBackend for LocalBackend {
         let mut child = cmd
             .spawn()
             .with_context(|| format!("failed to spawn bash in {:?}", req.cwd))?;
+        let child_pid = child.id();
+        let _pg_guard = ProcessGroupGuard::new(child_pid);
         let mut stdout_pipe = child.stdout.take().unwrap();
         let mut stderr_pipe = child.stderr.take().unwrap();
 
@@ -95,6 +106,7 @@ impl ExecutionBackend for LocalBackend {
             Ok(Ok(status)) => (status.code().unwrap_or(-1), false),
             Ok(Err(e)) => return Err(e.into()),
             Err(_) => {
+                kill_process_group(child_pid);
                 let _ = child.kill().await;
                 let _ = child.wait().await;
                 (124, true)
@@ -126,6 +138,79 @@ pub struct DockerBackend {
 impl ExecutionBackend for DockerBackend {
     fn name(&self) -> &str {
         "docker"
+    }
+
+    fn is_remote_isolated(&self) -> bool {
+        true
+    }
+
+    async fn read_file(&self, path: &Path) -> Result<Vec<u8>> {
+        let output = Command::new("docker")
+            .arg("exec")
+            .arg("-i")
+            .arg(&self.container)
+            .arg("cat")
+            .arg("--")
+            .arg(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to spawn docker exec cat on container {} for {:?}",
+                    self.container, path
+                )
+            })?;
+        if !output.status.success() {
+            let err = String::from_utf8_lossy(&output.stderr);
+            bail!(
+                "docker read_file failed in container {} for {:?}: {}",
+                self.container,
+                path,
+                err.trim()
+            );
+        }
+        Ok(output.stdout)
+    }
+
+    async fn write_file(&self, path: &Path, bytes: &[u8]) -> Result<()> {
+        let mut child = Command::new("docker")
+            .arg("exec")
+            .arg("-i")
+            .arg(&self.container)
+            .arg("sh")
+            .arg("-lc")
+            .arg(r#"mkdir -p "$(dirname "$1")" && cat > "$1""#)
+            .arg("--")
+            .arg(path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .with_context(|| {
+                format!(
+                    "failed to spawn docker exec write_file on container {} for {:?}",
+                    self.container, path
+                )
+            })?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(bytes).await?;
+            stdin.shutdown().await?;
+        }
+        let output = child.wait_with_output().await?;
+        if !output.status.success() {
+            let err = String::from_utf8_lossy(&output.stderr);
+            bail!(
+                "docker write_file failed in container {} for {:?}: {}",
+                self.container,
+                path,
+                err.trim()
+            );
+        }
+        Ok(())
     }
 
     async fn exec(&self, req: ExecRequest) -> Result<ExecOutput> {
@@ -250,6 +335,42 @@ impl ExecutionBackend for ExecAgentBackend {
             let _ = req;
             bail!("dsh-exec-agent UDS backend requires unix")
         }
+    }
+}
+
+struct ProcessGroupGuard {
+    pid: Option<u32>,
+}
+
+impl ProcessGroupGuard {
+    fn new(pid: Option<u32>) -> Self {
+        Self { pid }
+    }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        kill_process_group(self.pid);
+    }
+}
+
+fn kill_process_group(pid: Option<u32>) {
+    let Some(pid) = pid else {
+        return;
+    };
+    #[cfg(unix)]
+    {
+        let pgid = format!("-{pid}");
+        let _ = std::process::Command::new("kill")
+            .args(["-KILL", "--", &pgid])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
     }
 }
 

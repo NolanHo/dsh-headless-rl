@@ -245,6 +245,15 @@ impl ChatMessage {
     }
 }
 
+/// One top-k candidate logprob entry returned when `top_logprobs` is requested.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TopLogprobEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_id: Option<i64>,
+    pub token: String,
+    pub logprob: f64,
+}
+
 /// Per-step token-ID / logprob capture for zero train-inference mismatch RL (vLLM / SGLang / Verl / Mint).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct StepTokenTrace {
@@ -255,6 +264,8 @@ pub struct StepTokenTrace {
     pub response_token_ids: Vec<i64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub response_logprobs: Vec<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub response_top_logprobs: Vec<Vec<TopLogprobEntry>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finish_reason: Option<String>,
 }
@@ -550,6 +561,7 @@ mod tests {
                 prompt_token_ids: vec![1, 2, 3],
                 response_token_ids: vec![4, 5],
                 response_logprobs: vec![-0.1, -0.2],
+                response_top_logprobs: Vec::new(),
                 finish_reason: Some("tool_calls".into()),
             },
             StepTokenTrace {
@@ -558,6 +570,7 @@ mod tests {
                 prompt_token_ids: vec![1, 2, 3, 4, 5, 6, 7],
                 response_token_ids: vec![8, 9, 10],
                 response_logprobs: vec![-0.3, -0.4, -0.5],
+                response_top_logprobs: Vec::new(),
                 finish_reason: Some("stop".into()),
             },
         ];

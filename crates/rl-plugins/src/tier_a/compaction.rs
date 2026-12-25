@@ -13,12 +13,14 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 use async_trait::async_trait;
-use rl_core::{PreStepDecision, PreStepHook, ToolContext};
+use rl_core::{PreStepDecision, PreStepHook, StepUsageContext, ToolContext};
 use rl_llm::CompletionRequest;
-use rl_protocol::{ChatMessage, MessageRole, TokenUsage};
+use rl_protocol::{ChatMessage, MessageRole};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::warn;
+
+use crate::sol_pi::economic_compact::{EconomicCompactionController, EconomicCompactionInput};
 
 /// Callback supplying active TODO items to preserve across context compactions.
 pub type TodoProvider = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
@@ -27,8 +29,11 @@ pub type TodoProvider = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CompactionConfig {
-    /// Approximate token threshold that triggers compaction (default: `96_000`).
-    pub trigger_tokens: u64,
+    /// Explicit token threshold that triggers compaction. When `None`, derives
+    /// `(context_window as f64 * trigger_ratio)` from `StepUsageContext.context_window`.
+    pub trigger_tokens: Option<u64>,
+    /// Context window fraction used when `trigger_tokens` is `None` (default: `0.5`).
+    pub trigger_ratio: f64,
     /// Minimum number of trailing messages kept verbatim (default: `10`).
     pub keep_recent_messages: usize,
     /// Max output tokens for the summarization LLM request (default: `2048`).
@@ -40,7 +45,8 @@ pub struct CompactionConfig {
 impl Default for CompactionConfig {
     fn default() -> Self {
         Self {
-            trigger_tokens: 96_000,
+            trigger_tokens: None,
+            trigger_ratio: 0.5,
             keep_recent_messages: 10,
             summary_max_tokens: 2048,
             max_pressure_failures: 2,
@@ -51,14 +57,15 @@ impl Default for CompactionConfig {
 #[derive(Debug, Default)]
 struct CompactionState {
     pressure_failures: u32,
-    last_seen_cumulative_input: u64,
     compacted_last_step: bool,
 }
 
-/// Pre-step hook performing LLM-driven (with deterministic fallback) context compaction.
+/// Pre-step hook performing LLM-driven (with deterministic fallback) context compaction,
+/// optionally gated by [`EconomicCompactionController`].
 pub struct CompactionPlugin {
     config: CompactionConfig,
     todo_provider: Option<TodoProvider>,
+    economic_gate: Option<Arc<EconomicCompactionController>>,
     states: Mutex<HashMap<String, CompactionState>>,
 }
 
@@ -67,8 +74,17 @@ impl CompactionPlugin {
         Self {
             config,
             todo_provider,
+            economic_gate: None,
             states: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub fn with_economic_gate(
+        mut self,
+        gate: Option<Arc<EconomicCompactionController>>,
+    ) -> Self {
+        self.economic_gate = gate;
+        self
     }
 
     fn estimate_tokens(messages: &[ChatMessage]) -> u64 {
@@ -315,29 +331,41 @@ impl PreStepHook for CompactionPlugin {
         &self,
         ctx: &ToolContext,
         messages: &mut Vec<ChatMessage>,
-        usage: &TokenUsage,
+        usage_ctx: &StepUsageContext,
     ) -> Result<PreStepDecision> {
+        let est_tokens = Self::estimate_tokens(messages);
+        let last_step_input = usage_ctx
+            .last_step_usage
+            .as_ref()
+            .map(|u| u.input_tokens)
+            .unwrap_or(0);
+        let compacted_prev = {
+            let mut map = self.states.lock().unwrap();
+            let st = map.entry(ctx.session_id.clone()).or_default();
+            let prev = st.compacted_last_step;
+            st.compacted_last_step = false;
+            prev
+        };
+        let effective_tokens = if compacted_prev {
+            est_tokens
+        } else {
+            est_tokens.max(last_step_input)
+        };
+
+        if let Some(gate) = &self.economic_gate
+            && last_step_input > 0
+        {
+            gate.record_request(&ctx.session_id, last_step_input);
+        }
+
         if messages.len() <= self.config.keep_recent_messages.saturating_add(2) {
             return Ok(PreStepDecision::Continue);
         }
 
-        let est_tokens = Self::estimate_tokens(messages);
-        let usage_step_hint = {
-            let mut map = self.states.lock().unwrap();
-            let st = map.entry(ctx.session_id.clone()).or_default();
-            let delta = usage
-                .input_tokens
-                .saturating_sub(st.last_seen_cumulative_input);
-            st.last_seen_cumulative_input = usage.input_tokens;
-            let hint = if st.compacted_last_step { 0 } else { delta };
-            st.compacted_last_step = false;
-            hint
-        };
-
-        let effective_tokens = est_tokens.max(usage_step_hint);
-        if effective_tokens < self.config.trigger_tokens {
-            return Ok(PreStepDecision::Continue);
-        }
+        let context_window = usage_ctx.context_window.max(16_384);
+        let threshold = self.config.trigger_tokens.unwrap_or_else(|| {
+            ((context_window as f64) * self.config.trigger_ratio.clamp(0.1, 0.95)) as u64
+        });
 
         let prefix_end = if messages
             .first()
@@ -352,6 +380,37 @@ impl PreStepHook for CompactionPlugin {
         };
 
         let older = &messages[prefix_end..split_idx];
+        let mut economic_eval = None;
+        if let Some(gate) = &self.economic_gate {
+            let window_near = effective_tokens
+                >= context_window.saturating_sub(gate.config().reserve_tokens);
+            if effective_tokens < threshold && !window_near {
+                return Ok(PreStepDecision::Continue);
+            }
+            let archive_tokens = Self::estimate_tokens(older);
+            let remaining_steps = if usage_ctx.max_steps > 0 {
+                Some(usage_ctx.max_steps.saturating_sub(usage_ctx.steps_taken) as f64)
+            } else {
+                None
+            };
+            let eval = gate.evaluate(
+                &ctx.session_id,
+                &EconomicCompactionInput {
+                    context_tokens: effective_tokens,
+                    context_window,
+                    archive_tokens,
+                    write_tokens: Some(effective_tokens),
+                    remaining_steps_estimate: remaining_steps,
+                    cache_write_read_ratio: None,
+                },
+            );
+            if !eval.should_compact {
+                return Ok(PreStepDecision::Continue);
+            }
+            economic_eval = Some(eval);
+        } else if effective_tokens < threshold {
+            return Ok(PreStepDecision::Continue);
+        }
         let touched_files = extract_touched_files(older);
         let active_todos = self
             .todo_provider
@@ -393,6 +452,7 @@ impl PreStepHook for CompactionPlugin {
             reasoning_effort: None,
             stream: false,
             logprobs: false,
+            top_logprobs: None,
             return_token_ids: false,
             prompt_token_ids: None,
             extra_body: serde_json::Map::new(),
@@ -445,6 +505,10 @@ impl PreStepHook for CompactionPlugin {
         compacted.push(summary_msg);
         compacted.extend_from_slice(&messages[split_idx..]);
         *messages = compacted;
+
+        if let (Some(gate), Some(eval)) = (&self.economic_gate, economic_eval) {
+            gate.record_compaction(&ctx.session_id, eval.saving_tokens, eval.new_debt_tokens);
+        }
 
         Ok(PreStepDecision::Continue)
     }
@@ -502,7 +566,8 @@ mod tests {
 
         let plugin = CompactionPlugin::new(
             CompactionConfig {
-                trigger_tokens: 100,
+                trigger_tokens: Some(100),
+                trigger_ratio: 0.5,
                 keep_recent_messages: 3,
                 summary_max_tokens: 512,
                 max_pressure_failures: 2,
@@ -546,7 +611,7 @@ mod tests {
         ];
 
         let dec = plugin
-            .before_step(&ctx, &mut messages, &TokenUsage::default())
+            .before_step(&ctx, &mut messages, &StepUsageContext::default())
             .await
             .unwrap();
         assert_eq!(dec, PreStepDecision::Continue);
@@ -580,7 +645,8 @@ mod tests {
         let ctx = make_ctx(llm);
         let plugin = CompactionPlugin::new(
             CompactionConfig {
-                trigger_tokens: 50,
+                trigger_tokens: Some(50),
+                trigger_ratio: 0.5,
                 keep_recent_messages: 2,
                 summary_max_tokens: 256,
                 max_pressure_failures: 2,
@@ -598,14 +664,14 @@ mod tests {
 
         // First failure: leaves messages unchanged.
         plugin
-            .before_step(&ctx, &mut messages, &TokenUsage::default())
+            .before_step(&ctx, &mut messages, &StepUsageContext::default())
             .await
             .unwrap();
         assert_eq!(messages.len(), 5);
 
         // Second failure reaches max_pressure_failures -> deterministic compaction!
         plugin
-            .before_step(&ctx, &mut messages, &TokenUsage::default())
+            .before_step(&ctx, &mut messages, &StepUsageContext::default())
             .await
             .unwrap();
         assert_eq!(messages.len(), 4);

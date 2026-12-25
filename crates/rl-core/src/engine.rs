@@ -19,7 +19,7 @@ use tokio::sync::Semaphore;
 
 use crate::traits::{
     PostToolHook, PreStepDecision, PreStepHook, PreToolDecision, PreToolHook, PromptSection,
-    RolloutBudget, Tool, ToolContext, TurnGuard, TurnGuardDecision,
+    RolloutBudget, StepUsageContext, Tool, ToolContext, TurnGuard, TurnGuardDecision,
 };
 
 /// Weak back-reference handle to a frozen `Arc<PluginRegistry>` so tools like
@@ -94,6 +94,33 @@ impl PluginRegistry {
         self.tool_index.get(name).map(|&i| self.tools[i].clone())
     }
 
+    /// Run all registered `PreToolHook`s against `call`, returning `Some(denied_result)` if
+    /// any hook blocks execution. Used by `AgentRunner` and fused composite tools like `edit_and_run`.
+    pub async fn run_pre_tool_hooks(
+        &self,
+        ctx: &ToolContext,
+        call: &mut ToolCall,
+    ) -> Result<Option<ToolResult>> {
+        for hook in &self.pre_tool_hooks {
+            match hook.before_tool(ctx, call).await? {
+                PreToolDecision::Allow => {}
+                PreToolDecision::ModifyArgs(new_args) => {
+                    call.arguments = new_args;
+                }
+                PreToolDecision::Deny { reason } => {
+                    return Ok(Some(ToolResult {
+                        call_id: call.id.clone(),
+                        name: call.name.clone(),
+                        content: format!("Denied by {}: {}", hook.id(), reason),
+                        is_error: true,
+                        metadata: Some(json!({ "deniedBy": hook.id() })),
+                    }));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     pub fn tool_definitions(&self) -> Vec<rl_protocol::ToolDefinition> {
         self.tools.iter().map(|t| t.definition()).collect()
     }
@@ -128,7 +155,15 @@ pub struct RolloutConfig {
     pub reasoning_effort: Option<String>,
     pub stream: bool,
     pub logprobs: bool,
+    #[serde(default)]
+    pub top_logprobs: Option<u32>,
     pub return_token_ids: bool,
+    /// Model context window limit in tokens (used by `compaction` and `economic_compact`).
+    #[serde(default = "default_context_window")]
+    pub context_window: u64,
+    /// Clear earlier-turn `reasoning_content` when a new user message starts a fresh turn.
+    #[serde(default = "default_true")]
+    pub clear_thinking_on_new_turn: bool,
     pub budget: RolloutBudget,
     /// Optional path to persist DSH Session v4 log (`.jsonl` or `.jsonl.zstd`).
     pub session_log_path: Option<PathBuf>,
@@ -157,7 +192,10 @@ impl Default for RolloutConfig {
             reasoning_effort: None,
             stream: true,
             logprobs: true,
+            top_logprobs: None,
             return_token_ids: true,
+            context_window: default_context_window(),
+            clear_thinking_on_new_turn: true,
             budget: RolloutBudget::default(),
             session_log_path: None,
             delegation_depth: 0,
@@ -191,9 +229,28 @@ impl AgentRunner {
 
     /// Execute a fresh headless RL rollout from a user prompt.
     pub async fn run(&self, config: RolloutConfig, user_prompt: &str) -> Result<VerlTrajectoryRecord> {
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        self.run_cancellable(config, user_prompt, rx).await
+    }
+
+    /// Execute a fresh headless RL rollout that cleanly stops and flushes when `cancel` becomes `true`.
+    pub async fn run_cancellable(
+        &self,
+        config: RolloutConfig,
+        user_prompt: &str,
+        cancel: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<VerlTrajectoryRecord> {
         let header = SessionHeader::new(&config.session_id, config.cwd.to_string_lossy());
-        self.run_with_initial_state(config, header, Vec::new(), None, None, Some(user_prompt))
-            .await
+        self.run_with_initial_state(
+            config,
+            header,
+            Vec::new(),
+            None,
+            None,
+            Some(user_prompt),
+            cancel,
+        )
+        .await
     }
 
     /// Deterministically fork from an existing DSH `session.v4.jsonl(.zstd)` log at `fork_seq`
@@ -204,6 +261,20 @@ impl AgentRunner {
         fork_seq: u64,
         config: RolloutConfig,
         continuation_prompt: Option<&str>,
+    ) -> Result<VerlTrajectoryRecord> {
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        self.fork_and_run_cancellable(parent_log_path, fork_seq, config, continuation_prompt, rx)
+            .await
+    }
+
+    /// Fork and run with cooperative cancellation (`SIGTERM` / `SIGINT` graceful flush).
+    pub async fn fork_and_run_cancellable(
+        &self,
+        parent_log_path: impl AsRef<Path>,
+        fork_seq: u64,
+        config: RolloutConfig,
+        continuation_prompt: Option<&str>,
+        cancel: tokio::sync::watch::Receiver<bool>,
     ) -> Result<VerlTrajectoryRecord> {
         let parent = read_session_log(parent_log_path)?;
         let prefix: Vec<SessionEvent> = parent
@@ -224,6 +295,7 @@ impl AgentRunner {
             Some(parent.header.id),
             Some(fork_seq),
             continuation_prompt,
+            cancel,
         )
         .await
         .map(|mut rec| {
@@ -235,6 +307,7 @@ impl AgentRunner {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_with_initial_state(
         &self,
         config: RolloutConfig,
@@ -243,6 +316,7 @@ impl AgentRunner {
         parent_id: Option<String>,
         fork_seq: Option<u64>,
         user_prompt: Option<&str>,
+        mut cancel: tokio::sync::watch::Receiver<bool>,
     ) -> Result<VerlTrajectoryRecord> {
         let started = Instant::now();
         std::fs::create_dir_all(&config.scratch_dir)?;
@@ -294,6 +368,9 @@ impl AgentRunner {
         let turn_num = 1u32;
         emit("turn/start", json!({ "turn": turn_num }), false)?;
         if let Some(prompt) = user_prompt {
+            if config.clear_thinking_on_new_turn {
+                clear_prior_reasoning(&mut messages);
+            }
             let msg_id = format!("msg-{}", uuid::Uuid::new_v4());
             messages.push(ChatMessage::user(prompt));
             emit(
@@ -309,6 +386,8 @@ impl AgentRunner {
 
         let tool_defs = self.registry.tool_definitions();
         let mut cumulative_usage = TokenUsage::default();
+        let mut last_step_usage: Option<TokenUsage> = None;
+        let mut upstream_retry_wait_ms: u64 = 0;
         let mut step_traces: Vec<StepTokenTrace> = Vec::new();
         let mut steps_taken: u32 = 0;
         let mut tool_calls_count: u32 = 0;
@@ -316,12 +395,18 @@ impl AgentRunner {
         let stop_reason;
 
         loop {
-            // Hard wall-clock / step / token budget checks
+            if *cancel.borrow() {
+                stop_reason = RolloutStopReason::Cancelled;
+                break;
+            }
+            // Hard wall-clock (excluding upstream retry waits), step, and token budget checks
             if steps_taken >= config.budget.max_steps {
                 stop_reason = RolloutStopReason::MaxSteps;
                 break;
             }
-            if started.elapsed().as_millis() as u64 >= config.budget.max_wall_ms {
+            let active_wall_ms =
+                (started.elapsed().as_millis() as u64).saturating_sub(upstream_retry_wait_ms);
+            if active_wall_ms >= config.budget.max_wall_ms {
                 stop_reason = RolloutStopReason::Timeout;
                 break;
             }
@@ -333,15 +418,26 @@ impl AgentRunner {
             steps_taken += 1;
             ctx.step = steps_taken;
 
-            // Pre-step hooks (compaction, thrash-guard, micro-compact, etc.)
+            let usage_ctx = StepUsageContext {
+                cumulative_usage: cumulative_usage.clone(),
+                last_step_usage: last_step_usage.clone(),
+                context_window: config.context_window,
+                steps_taken,
+                max_steps: config.budget.max_steps,
+            };
+
+            // Pre-step hooks (observation-pack, micro-compact, economic compaction, thrash-guard, etc.)
             let mut early_stop: Option<RolloutStopReason> = None;
             for hook in &self.registry.pre_step_hooks {
                 match hook
-                    .before_step(&ctx, &mut messages, &cumulative_usage)
+                    .before_step(&ctx, &mut messages, &usage_ctx)
                     .await?
                 {
                     PreStepDecision::Continue => {}
                     PreStepDecision::InjectUserMessage(text) => {
+                        if config.clear_thinking_on_new_turn {
+                            clear_prior_reasoning(&mut messages);
+                        }
                         messages.push(ChatMessage::user(text.clone()));
                         emit(
                             "user/message",
@@ -391,35 +487,48 @@ impl AgentRunner {
                 reasoning_effort: config.reasoning_effort.clone(),
                 stream: config.stream,
                 logprobs: config.logprobs,
+                top_logprobs: config.top_logprobs,
                 return_token_ids: config.return_token_ids,
                 prompt_token_ids: None,
                 extra_body: config.extra_body.clone(),
             };
 
-            let resp = match self.llm.complete(&req).await {
-                Ok(r) => r,
-                Err(e) => {
-                    emit(
-                        "plugin:rl/llm-error",
-                        json!({ "step": steps_taken, "error": e.to_string() }),
-                        true,
-                    )?;
-                    stop_reason = RolloutStopReason::Error;
+            let resp = tokio::select! {
+                biased;
+                _ = wait_for_cancel(&mut cancel) => {
+                    stop_reason = RolloutStopReason::Cancelled;
                     break;
+                }
+                res = self.llm.complete(&req) => match res {
+                    Ok(r) => r,
+                    Err(e) => {
+                        emit(
+                            "plugin:rl/llm-error",
+                            json!({ "step": steps_taken, "error": e.to_string() }),
+                            true,
+                        )?;
+                        stop_reason = RolloutStopReason::Error;
+                        break;
+                    }
                 }
             };
 
+            upstream_retry_wait_ms =
+                upstream_retry_wait_ms.saturating_add(resp.upstream_retry_wait_ms);
             cumulative_usage.add_assign(&resp.usage);
+            last_step_usage = Some(resp.usage.clone());
 
             if !resp.prompt_token_ids.is_empty()
                 || !resp.response_token_ids.is_empty()
                 || !resp.response_logprobs.is_empty()
+                || !resp.response_top_logprobs.is_empty()
             {
                 let trace = StepTokenTrace {
                     step: steps_taken,
                     prompt_token_ids: resp.prompt_token_ids.clone(),
                     response_token_ids: resp.response_token_ids.clone(),
                     response_logprobs: resp.response_logprobs.clone(),
+                    response_top_logprobs: resp.response_top_logprobs.clone(),
                     finish_reason: resp.finish_reason.clone(),
                 };
                 emit(
@@ -484,6 +593,9 @@ impl AgentRunner {
                     }
                 }
                 if let Some(nudge) = guard_continue {
+                    if config.clear_thinking_on_new_turn {
+                        clear_prior_reasoning(&mut messages);
+                    }
                     messages.push(ChatMessage::user(nudge.clone()));
                     emit(
                         "user/message",
@@ -526,8 +638,21 @@ impl AgentRunner {
                 }));
             }
 
-            for h in handles {
-                let res = h.await??;
+            let mut cancelled_in_tools = false;
+            let mut handle_iter = handles.into_iter();
+            while let Some(mut h) = handle_iter.next() {
+                let res = tokio::select! {
+                    biased;
+                    _ = wait_for_cancel(&mut cancel) => {
+                        h.abort();
+                        for remaining in handle_iter {
+                            remaining.abort();
+                        }
+                        cancelled_in_tools = true;
+                        break;
+                    }
+                    joined = &mut h => joined??,
+                };
                 emit(
                     "tool/result",
                     json!({
@@ -539,6 +664,10 @@ impl AgentRunner {
                     false,
                 )?;
                 messages.push(ChatMessage::tool(res.call_id, res.name, res.content));
+            }
+            if cancelled_in_tools {
+                stop_reason = RolloutStopReason::Cancelled;
+                break;
             }
 
             emit("step/end", json!({ "step": steps_taken, "usage": resp.usage }), false)?;
@@ -576,31 +705,44 @@ impl AgentRunner {
     }
 }
 
+fn default_context_window() -> u64 {
+    200_000
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn clear_prior_reasoning(messages: &mut [ChatMessage]) {
+    for msg in messages.iter_mut() {
+        if msg.role == MessageRole::Assistant {
+            msg.reasoning_content = None;
+        }
+    }
+}
+
+async fn wait_for_cancel(rx: &mut tokio::sync::watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            // Sender dropped without cancelling -> stay pending forever.
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
 async fn execute_single_tool(
     registry: &PluginRegistry,
     ctx: &ToolContext,
     mut call: ToolCall,
 ) -> Result<ToolResult> {
-    for hook in &registry.pre_tool_hooks {
-        match hook.before_tool(ctx, &call).await? {
-            PreToolDecision::Allow => {}
-            PreToolDecision::ModifyArgs(new_args) => {
-                call.arguments = new_args;
-            }
-            PreToolDecision::Deny { reason } => {
-                let mut denied = ToolResult {
-                    call_id: call.id.clone(),
-                    name: call.name.clone(),
-                    content: format!("Denied by {}: {}", hook.id(), reason),
-                    is_error: true,
-                    metadata: Some(json!({ "deniedBy": hook.id() })),
-                };
-                for post in &registry.post_tool_hooks {
-                    post.after_tool(ctx, &call, &mut denied).await?;
-                }
-                return Ok(denied);
-            }
+    if let Some(mut denied) = registry.run_pre_tool_hooks(ctx, &mut call).await? {
+        for post in &registry.post_tool_hooks {
+            post.after_tool(ctx, &call, &mut denied).await?;
         }
+        return Ok(denied);
     }
 
     let mut result = match registry.get_tool(&call.name) {
@@ -775,6 +917,7 @@ mod tests {
                     prompt_token_ids: vec![1, 2, 3],
                     response_token_ids: vec![4, 5],
                     response_logprobs: vec![-0.1, -0.2],
+                    ..Default::default()
                 },
                 CompletionResponse {
                     id: Some("r2".into()),
@@ -786,6 +929,7 @@ mod tests {
                     prompt_token_ids: vec![1, 2, 3, 4, 5, 6, 7],
                     response_token_ids: vec![8, 9],
                     response_logprobs: vec![-0.05, -0.04],
+                    ..Default::default()
                 },
             ]),
         });
@@ -831,5 +975,40 @@ mod tests {
         let fork_traj = fork_runner.fork_and_run(&log_path, 5, fcfg, None).await.unwrap();
         assert_eq!(fork_traj.final_answer.as_deref(), Some("Branch B: pong"));
         assert_eq!(fork_traj.parent_trajectory_id.as_deref(), Some(traj.trajectory_id.as_str()));
+    }
+
+    #[tokio::test]
+    async fn cancels_cleanly_and_flushes_v4_log_on_signal() {
+        struct SlowLlm;
+        #[async_trait]
+        impl LlmClient for SlowLlm {
+            async fn complete(&self, _req: &CompletionRequest) -> Result<CompletionResponse> {
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                Ok(CompletionResponse::default())
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let log_path = dir.path().join("cancelled.v4.jsonl.zstd");
+        let runner = AgentRunner::new(
+            Arc::new(SlowLlm),
+            Arc::new(LocalBackend),
+            Arc::new(PluginRegistry::new()),
+        );
+        let cfg = RolloutConfig {
+            cwd: dir.path().to_path_buf(),
+            scratch_dir: dir.path().join("scratch"),
+            session_log_path: Some(log_path.clone()),
+            ..Default::default()
+        };
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let _ = tx.send(true);
+        });
+        let traj = runner.run_cancellable(cfg, "long task", rx).await.unwrap();
+        assert_eq!(traj.stop_reason, RolloutStopReason::Cancelled);
+        let stored = read_session_log(&log_path).unwrap();
+        assert!(stored.events.iter().any(|e| e.event_type == "turn/end"));
     }
 }

@@ -1,6 +1,6 @@
 {
-  "name": "full-17-plugin-baseline",
-  "description": "Template listing all 17 independently toggleable plugins in dsh-headless-rl. Set any entry to false for leave-one-out RL ablation, and pass via `dsh-rl run --plugins-config ablation.example.json` (or `dsh-rl batch` / `dsh-rl serve-rpc`).",
+  "name": "full-23-plugin-baseline",
+  "description": "Template listing all 23 independently toggleable modules in dsh-headless-rl (6 built-in tool groups + 7 Tier A + 4 Tier B + 6 SoL-Pi/Kagari RL modules). Set any entry to false for leave-one-out RL ablation, and pass via `dsh-rl run --plugins-config ablation.example.json`.",
   "plugins": {
     "bash": true,
     "jobs": true,
@@ -18,6 +18,12 @@
     "ptc": true,
     "skills": true,
     "mcp": true,
-    "goal": true
+    "goal": true,
+    "action_fusion": true,
+    "observation_pack": true,
+    "evidence_reducer": true,
+    "economic_compact": true,
+    "kagari_constitution": true,
+    "verify_edits": true
   }
 }

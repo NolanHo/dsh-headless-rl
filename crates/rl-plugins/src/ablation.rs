@@ -1,15 +1,17 @@
 //! Declarative per-plugin ablation switches and catalog introspection.
 //!
-//! Every built-in tool group, Tier A plugin, and Tier B plugin can be enabled or
-//! disabled independently via CLI flags (`--disable-plugin`, `--enable-plugin`,
-//! `--plugins-config`), JSON-RPC (`plugins`, `disable_plugins`, `enable_plugins`),
-//! or Python `RolloutRequest` — enabling clean leave-one-out and additive RL ablations.
+//! Every built-in tool group, Tier A plugin, Tier B plugin, and SoL-Pi / Kagari RL module
+//! (**23 modules total**) can be enabled or disabled independently via CLI flags
+//! (`--disable-plugin`, `--enable-plugin`, `--plugins-config`), JSON-RPC
+//! (`plugins`, `disable_plugins`, `enable_plugins`), or Python `RolloutRequest` —
+//! enabling clean leave-one-out and additive RL ablations.
 
 use std::collections::BTreeMap;
 
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
+use crate::sol_pi::SolPiConfig;
 use crate::tier_a::TierAConfig;
 use crate::tier_b::TierBConfig;
 
@@ -25,9 +27,9 @@ pub struct PluginDescriptor {
     pub description: &'static str,
 }
 
-/// Complete catalog of all 17 individually toggleable modules in `dsh-headless-rl`.
+/// Complete catalog of all 23 individually toggleable modules in `dsh-headless-rl`.
 pub const PLUGIN_CATALOG: &[PluginDescriptor] = &[
-    // Built-in workspace tool groups
+    // Built-in workspace tool groups (6)
     PluginDescriptor {
         id: "bash",
         aliases: &[],
@@ -82,7 +84,7 @@ pub const PLUGIN_CATALOG: &[PluginDescriptor] = &[
         hooks: &[],
         description: "Structured task tracking shared with compaction summaries",
     },
-    // Tier A core harness plugins
+    // Tier A core harness plugins (7)
     PluginDescriptor {
         id: "admission",
         aliases: &["shell_policy"],
@@ -90,7 +92,7 @@ pub const PLUGIN_CATALOG: &[PluginDescriptor] = &[
         default_enabled: true,
         tools: &[],
         hooks: &["pre_tool"],
-        description: "Shell safety guardrails blocking long/infinite sleeps, polling loops, fork bombs, and destructive root wipes",
+        description: "Shell safety guardrails blocking sleeps, polling loops, detached processes, pattern kills, fork bombs, root wipes, and optional closed-book/RL hygiene rules",
     },
     PluginDescriptor {
         id: "thrash_guard",
@@ -146,7 +148,7 @@ pub const PLUGIN_CATALOG: &[PluginDescriptor] = &[
         hooks: &["turn_guard"],
         description: "In-process async child agent delegation with depth cap and turn guard",
     },
-    // Tier B advanced plugins
+    // Tier B advanced plugins (4)
     PluginDescriptor {
         id: "ptc",
         aliases: &["run_code", "hybrid_ptc"],
@@ -182,6 +184,61 @@ pub const PLUGIN_CATALOG: &[PluginDescriptor] = &[
         tools: &["goal"],
         hooks: &["prompt_section", "turn_guard"],
         description: "Headless multi-round goal state machine and turn guard",
+    },
+    // SoL-Pi efficiency suite + Kagari RL discipline modules (6)
+    PluginDescriptor {
+        id: "action_fusion",
+        aliases: &["edit_and_run"],
+        tier: "sol_pi",
+        default_enabled: true,
+        tools: &["edit_and_run"],
+        hooks: &[],
+        description: "Fuses edit/write/apply_patch + follow-up validation command with per-file serialization, SHA-256 interference guard, and admission checks",
+    },
+    PluginDescriptor {
+        id: "observation_pack",
+        aliases: &["obs_recall", "obs_pack"],
+        tier: "sol_pi",
+        default_enabled: true,
+        tools: &["obs_recall"],
+        hooks: &["post_tool", "pre_step"],
+        description: "Content-addressed O_NOFOLLOW observation archive, cross-call dedup, delayed KV-cache-safe packing, and UTF-8 paged recall",
+    },
+    PluginDescriptor {
+        id: "evidence_reducer",
+        aliases: &["evidence"],
+        tier: "sol_pi",
+        default_enabled: true,
+        tools: &[],
+        hooks: &["post_tool"],
+        description: "Fail-open verbatim-quote reduction of long diagnostic build/test logs into kagari_evidence_receipt_v1",
+    },
+    PluginDescriptor {
+        id: "economic_compact",
+        aliases: &["econ_compact"],
+        tier: "sol_pi",
+        default_enabled: true,
+        tools: &[],
+        hooks: &["pre_step"],
+        description: "KV-cache economics compaction gate balancing prefix-rewrite debt against remaining step horizon with window-protection override",
+    },
+    PluginDescriptor {
+        id: "kagari_constitution",
+        aliases: &["constitution", "rl_constitution"],
+        tier: "sol_pi",
+        default_enabled: true,
+        tools: &[],
+        hooks: &["prompt_section"],
+        description: "Compact (<4 KiB) headless Kagari RL engineering constitution system prompt section",
+    },
+    PluginDescriptor {
+        id: "verify_edits",
+        aliases: &["kagari_turn_guard"],
+        tier: "sol_pi",
+        default_enabled: true,
+        tools: &[],
+        hooks: &["post_tool", "turn_guard"],
+        description: "One-shot verification-first turn guard nudging unverified code edits before turn completion",
     },
 ];
 
@@ -224,6 +281,13 @@ pub struct PluginSwitchSet {
     pub skills: bool,
     pub mcp: bool,
     pub goal: bool,
+    // SoL-Pi & Kagari RL
+    pub action_fusion: bool,
+    pub observation_pack: bool,
+    pub evidence_reducer: bool,
+    pub economic_compact: bool,
+    pub kagari_constitution: bool,
+    pub verify_edits: bool,
 }
 
 impl Default for PluginSwitchSet {
@@ -246,16 +310,23 @@ impl Default for PluginSwitchSet {
             skills: true,
             mcp: true,
             goal: true,
+            action_fusion: true,
+            observation_pack: true,
+            evidence_reducer: true,
+            economic_compact: true,
+            kagari_constitution: true,
+            verify_edits: true,
         }
     }
 }
 
 impl PluginSwitchSet {
-    /// Apply coarse tier switches (`enable_tier_a`, `enable_tier_b`, `hybrid_ptc`).
+    /// Apply coarse tier switches (`enable_tier_a`, `enable_tier_b`, `enable_sol_pi`, `hybrid_ptc`).
     pub fn apply_tier_flags(
         &mut self,
         enable_tier_a: bool,
         enable_tier_b: bool,
+        enable_sol_pi: bool,
         hybrid_ptc: Option<bool>,
     ) {
         if !enable_tier_a {
@@ -274,6 +345,14 @@ impl PluginSwitchSet {
             self.goal = false;
         } else if let Some(ptc_enabled) = hybrid_ptc {
             self.ptc = ptc_enabled;
+        }
+        if !enable_sol_pi {
+            self.action_fusion = false;
+            self.observation_pack = false;
+            self.evidence_reducer = false;
+            self.economic_compact = false;
+            self.kagari_constitution = false;
+            self.verify_edits = false;
         }
     }
 
@@ -304,6 +383,12 @@ impl PluginSwitchSet {
             "skills" => self.skills = enabled,
             "mcp" => self.mcp = enabled,
             "goal" => self.goal = enabled,
+            "action_fusion" => self.action_fusion = enabled,
+            "observation_pack" => self.observation_pack = enabled,
+            "evidence_reducer" => self.evidence_reducer = enabled,
+            "economic_compact" => self.economic_compact = enabled,
+            "kagari_constitution" => self.kagari_constitution = enabled,
+            "verify_edits" => self.verify_edits = enabled,
             _ => unreachable!("all PLUGIN_CATALOG ids handled"),
         }
         Ok(())
@@ -351,7 +436,17 @@ impl PluginSwitchSet {
         cfg.enable_goal = self.goal;
     }
 
-    /// Return sorted active plugin IDs.
+    /// Apply this switch set onto a `SolPiConfig`.
+    pub fn apply_to_sol_pi(&self, cfg: &mut SolPiConfig) {
+        cfg.enable_action_fusion = self.action_fusion;
+        cfg.enable_observation_pack = self.observation_pack;
+        cfg.enable_evidence_reducer = self.evidence_reducer;
+        cfg.enable_economic_compact = self.economic_compact;
+        cfg.enable_kagari_constitution = self.kagari_constitution;
+        cfg.enable_verify_edits = self.verify_edits;
+    }
+
+    /// Return active plugin IDs in catalog order.
     pub fn active_plugins(&self) -> Vec<&'static str> {
         self.as_pairs()
             .into_iter()
@@ -359,7 +454,7 @@ impl PluginSwitchSet {
             .collect()
     }
 
-    /// Return sorted disabled plugin IDs.
+    /// Return disabled plugin IDs in catalog order.
     pub fn disabled_plugins(&self) -> Vec<&'static str> {
         self.as_pairs()
             .into_iter()
@@ -367,7 +462,7 @@ impl PluginSwitchSet {
             .collect()
     }
 
-    fn as_pairs(&self) -> [(&'static str, bool); 17] {
+    fn as_pairs(&self) -> [(&'static str, bool); 23] {
         [
             ("bash", self.bash),
             ("jobs", self.jobs),
@@ -386,6 +481,12 @@ impl PluginSwitchSet {
             ("skills", self.skills),
             ("mcp", self.mcp),
             ("goal", self.goal),
+            ("action_fusion", self.action_fusion),
+            ("observation_pack", self.observation_pack),
+            ("evidence_reducer", self.evidence_reducer),
+            ("economic_compact", self.economic_compact),
+            ("kagari_constitution", self.kagari_constitution),
+            ("verify_edits", self.verify_edits),
         ]
     }
 }
@@ -427,32 +528,57 @@ mod tests {
     use super::*;
 
     #[test]
-    fn supports_leave_one_out_and_additive_ablations_and_rejects_unknown_ids() {
-        // Leave-one-out via aliases & hyphenated names
+    fn supports_leave_one_out_and_additive_ablations_across_all_23_plugins() {
+        assert_eq!(PLUGIN_CATALOG.len(), 23);
+
+        // Leave-one-out via aliases & hyphenated names (including SoL-Pi modules)
         let mut set = PluginSwitchSet::default();
         set.apply_overrides(
-            &BTreeMap::from([("run-code".into(), false), ("todo_write".into(), false)]),
-            &["subagent".into(), "code-structure".into()],
+            &BTreeMap::from([
+                ("run-code".into(), false),
+                ("edit-and-run".into(), false),
+                ("obs-recall".into(), false),
+            ]),
+            &[
+                "subagent".into(),
+                "code-structure".into(),
+                "kagari-constitution".into(),
+            ],
             &[],
         )
         .unwrap();
         assert!(!set.ptc);
-        assert!(!set.todo);
+        assert!(!set.action_fusion);
+        assert!(!set.observation_pack);
         assert!(!set.subagent);
         assert!(!set.code_structure);
-        assert!(set.admission && set.fs && set.bash);
+        assert!(!set.kagari_constitution);
+        assert!(set.evidence_reducer && set.economic_compact && set.verify_edits);
 
-        // Additive ablation: disable all Tier A & B, then re-enable ONLY admission + ptc
+        // Additive ablation: disable all Tier A, Tier B, and SoL-Pi, then enable ONLY admission + ptc + action_fusion
         let mut additive = PluginSwitchSet::default();
-        additive.apply_tier_flags(false, false, None);
+        additive.apply_tier_flags(false, false, false, None);
         additive
-            .apply_overrides(&BTreeMap::new(), &[], &["admission".into(), "ptc".into()])
+            .apply_overrides(
+                &BTreeMap::new(),
+                &[],
+                &[
+                    "admission".into(),
+                    "ptc".into(),
+                    "action_fusion".into(),
+                ],
+            )
             .unwrap();
         assert!(additive.admission);
         assert!(additive.ptc);
+        assert!(additive.action_fusion);
         assert!(!additive.subagent);
         assert!(!additive.goal);
-        assert!(!additive.compaction);
+        assert!(!additive.observation_pack);
+        assert!(!additive.evidence_reducer);
+        assert!(!additive.economic_compact);
+        assert!(!additive.kagari_constitution);
+        assert!(!additive.verify_edits);
 
         // Unknown plugin fails loud
         let err = additive.set("nonexistent_plugin", false).unwrap_err();
@@ -461,12 +587,16 @@ mod tests {
 
     #[test]
     fn parses_flat_and_nested_plugins_config_json() {
-        let flat = parse_plugins_config_json(r#"{"subagent": false, "ptc": true}"#).unwrap();
+        let flat = parse_plugins_config_json(
+            r#"{"subagent": false, "action_fusion": true, "economic_compact": false}"#,
+        )
+        .unwrap();
         assert_eq!(flat.get("subagent"), Some(&false));
-        assert_eq!(flat.get("ptc"), Some(&true));
+        assert_eq!(flat.get("action_fusion"), Some(&true));
+        assert_eq!(flat.get("economic_compact"), Some(&false));
 
         let nested = parse_plugins_config_json(
-            r#"{"name": "no-subagent", "plugins": {"subagent": false, "compaction": false}}"#,
+            r#"{"name": "no-sol-pi", "plugins": {"action_fusion": false, "observation_pack": false}}"#,
         )
         .unwrap();
         assert_eq!(nested.len(), 2);

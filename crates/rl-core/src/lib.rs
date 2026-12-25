@@ -6,5 +6,5 @@ pub use engine::{
 };
 pub use traits::{
     PostToolHook, PreStepDecision, PreStepHook, PreToolDecision, PreToolHook, PromptSection,
-    RolloutBudget, Tool, ToolContext, TurnGuard, TurnGuardDecision,
+    RolloutBudget, StepUsageContext, Tool, ToolContext, TurnGuard, TurnGuardDecision,
 };

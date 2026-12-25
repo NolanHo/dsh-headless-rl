@@ -3,8 +3,8 @@
 
 use anyhow::Result;
 use async_trait::async_trait;
-use rl_core::{PostToolHook, PreStepDecision, PreStepHook, ToolContext};
-use rl_protocol::{ChatMessage, MessageRole, TokenUsage, ToolCall, ToolResult};
+use rl_core::{PostToolHook, PreStepDecision, PreStepHook, StepUsageContext, ToolContext};
+use rl_protocol::{ChatMessage, MessageRole, ToolCall, ToolResult};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -188,7 +188,7 @@ impl PreStepHook for MicroCompactPlugin {
         &self,
         _ctx: &ToolContext,
         messages: &mut Vec<ChatMessage>,
-        _usage: &TokenUsage,
+        _usage: &StepUsageContext,
     ) -> Result<PreStepDecision> {
         let tool_indices: Vec<usize> = messages
             .iter()
@@ -319,7 +319,7 @@ mod tests {
         ];
 
         let dec = plugin
-            .before_step(&ctx, &mut msgs, &TokenUsage::default())
+            .before_step(&ctx, &mut msgs, &StepUsageContext::default())
             .await
             .unwrap();
         assert_eq!(dec, PreStepDecision::Continue);
@@ -334,7 +334,7 @@ mod tests {
         // Idempotent on second call.
         let snapshot = compacted.to_string();
         plugin
-            .before_step(&ctx, &mut msgs, &TokenUsage::default())
+            .before_step(&ctx, &mut msgs, &StepUsageContext::default())
             .await
             .unwrap();
         assert_eq!(msgs[1].content.as_deref(), Some(snapshot.as_str()));

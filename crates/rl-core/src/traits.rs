@@ -66,6 +66,21 @@ pub enum TurnGuardDecision {
     ContinueWithMessage(String),
 }
 
+/// Per-step token & context window signals passed to every [`PreStepHook`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StepUsageContext {
+    /// Cumulative token usage across all completed steps in this rollout.
+    pub cumulative_usage: TokenUsage,
+    /// Actual token usage reported by the most recent completed LLM step (`None` on step 1).
+    pub last_step_usage: Option<TokenUsage>,
+    /// Configured model context window limit in tokens (e.g. `200_000` or `500_000`).
+    pub context_window: u64,
+    /// 1-based step index about to execute.
+    pub steps_taken: u32,
+    /// Hard maximum step budget for this rollout.
+    pub max_steps: u32,
+}
+
 /// Hook invoked before each LLM step (can compact/prune messages, inject nudges, or early-stop).
 #[async_trait]
 pub trait PreStepHook: Send + Sync {
@@ -74,7 +89,7 @@ pub trait PreStepHook: Send + Sync {
         &self,
         ctx: &ToolContext,
         messages: &mut Vec<ChatMessage>,
-        usage: &TokenUsage,
+        usage: &StepUsageContext,
     ) -> Result<PreStepDecision>;
 }
 

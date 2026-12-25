@@ -1,18 +1,20 @@
 //! `dsh-rl`: Ultra-lightweight Rust headless DeepSeek Harness runtime for Agentic RL.
 //!
 //! Subcommands:
-//! - `run`: single headless rollout with full Tier A + Tier B plugins and DSH v4 / Verl output
+//! - `run`: single headless rollout with full Tier A + Tier B + SoL-Pi plugins and DSH v4 / Verl output
 //! - `batch`: concurrent multi-rollout runner reading JSONL prompts
 //! - `fork`: deterministic seq-level GRPO tree-branching from an existing `session.v4.jsonl(.zstd)`
 //! - `serve-rpc`: long-lived NDJSON RPC daemon (stdin/stdout or Unix socket) for Verl / Mint / Ray
 //! - `inspect`: inspect a persisted DSH `session.v4.jsonl(.zstd)` file
 //! - `export-verl`: export a persisted DSH `session.v4.jsonl(.zstd)` file to Verl trajectory JSON
+//! - `plugins`: list all 23 individually toggleable plugins/tool groups for RL ablation
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
@@ -20,23 +22,22 @@ use rl_core::{
     AgentRunner, PluginRegistry, RegistryHandle, RolloutBudget, RolloutConfig,
     reconstruct_messages_from_events,
 };
-use rl_llm::{LlmClient, OpenAiCompatClient};
+use rl_llm::{LlmClient, OpenAiCompatClient, OpenAiCompatClientOptions, UpstreamRetryConfig};
 use rl_plugins::tier_b::McpServerConfig;
 use rl_plugins::{
-    PLUGIN_CATALOG, PluginSwitchSet, TierAConfig, TierBConfig, TierBHandles,
-    parse_plugins_config_json, register_tier_a, register_tier_b,
+    EfficiencyLedger, PLUGIN_CATALOG, PluginSwitchSet, SolPiConfig, TierAConfig, TierBConfig,
+    TierBHandles, parse_plugins_config_json, register_sol_pi, register_tier_a_with_economic_gate,
+    register_tier_b,
 };
 use rl_protocol::{
     RolloutStopReason, StepTokenTrace, TokenUsage, VerlTrajectoryRecord, read_session_log,
 };
 use rl_sandbox::{DockerBackend, ExecAgentBackend, ExecutionBackend, LocalBackend};
-use rl_tools::{
-    BuiltinToolsConfig, BuiltinToolsHandles, register_builtin_tools_with_config,
-};
+use rl_tools::{BuiltinToolsConfig, BuiltinToolsHandles, register_builtin_tools_with_config};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader as TokioBufReader};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, watch};
 
 const DEFAULT_SYSTEM_PROMPT: &str = "You are an autonomous software engineering agent running in a headless Rust harness. Use the provided tools carefully, inspect files before editing, verify your changes, and provide a concise final answer.";
 
@@ -53,7 +54,7 @@ struct Cli {
 
 #[derive(Args, Debug, Clone)]
 struct SharedEndpointArgs {
-    /// OpenAI-compatible inference base URL (vLLM / SGLang / DeepSeek API).
+    /// OpenAI-compatible inference base URL (vLLM / SGLang / DeepSeek API / ModelProxy).
     #[arg(long, env = "DSH_RL_BASE_URL", default_value = "http://127.0.0.1:8000")]
     base_url: String,
 
@@ -65,9 +66,13 @@ struct SharedEndpointArgs {
     #[arg(long, env = "DSH_RL_MODEL", default_value = "default")]
     model: String,
 
-    /// Execution backend: `local`, `docker:<container>`, or `exec-agent:<uds-path>`.
+    /// Execution backend: `local` (recommended inside containers), `docker:<container>`, or `exec-agent:<uds-path>`.
     #[arg(long, env = "DSH_RL_BACKEND", default_value = "local")]
     backend: String,
+
+    /// Acknowledge host-FS tool limitations if pairing `--backend docker:<container>` with local-FS tools.
+    #[arg(long, default_value_t = false)]
+    allow_unsafe_host_fs_tools: bool,
 
     /// Optional JSON file containing an array of `McpServerConfig` objects.
     #[arg(long)]
@@ -85,6 +90,10 @@ struct SharedEndpointArgs {
     #[arg(long, default_value_t = false)]
     disable_tier_b: bool,
 
+    /// Disable all SoL-Pi & Kagari RL modules (action_fusion, observation_pack, evidence_reducer, economic_compact, kagari_constitution, verify_edits).
+    #[arg(long, default_value_t = false)]
+    disable_sol_pi: bool,
+
     /// Disable Hybrid PTC (`run_code`) while keeping other Tier B plugins (skills, MCP, goal) enabled.
     #[arg(long, default_value_t = false)]
     no_hybrid_ptc: bool,
@@ -93,11 +102,11 @@ struct SharedEndpointArgs {
     #[arg(long = "disable-plugin", value_delimiter = ',')]
     disable_plugins: Vec<String>,
 
-    /// Individually enable one or more plugins/tool groups (overrides `--disable-tier-a`/`--disable-tier-b` for additive ablations).
+    /// Individually enable one or more plugins/tool groups (overrides coarse disable flags for additive ablations).
     #[arg(long = "enable-plugin", value_delimiter = ',')]
     enable_plugins: Vec<String>,
 
-    /// Optional JSON file specifying per-plugin booleans (`{"subagent": false, "ptc": true}` or `{"plugins": {...}}`).
+    /// Optional JSON file specifying per-plugin booleans (`{"subagent": false}` or `{"plugins": {...}}`).
     #[arg(long)]
     plugins_config: Option<PathBuf>,
 
@@ -109,9 +118,53 @@ struct SharedEndpointArgs {
     #[arg(long, default_value_t = false)]
     no_logprobs: bool,
 
+    /// Request top-k alternative logprobs per token (e.g. `20` for MinT/OPD/TIS pipelines).
+    #[arg(long, env = "DSH_RL_TOP_LOGPROBS")]
+    top_logprobs: Option<u32>,
+
     /// Disable `return_token_ids: true` in completion requests.
     #[arg(long, default_value_t = false)]
     no_return_token_ids: bool,
+
+    /// Optional reasoning effort string forwarded verbatim (e.g. `low`, `medium`, `high`, `max`).
+    #[arg(long, env = "DSH_RL_REASONING_EFFORT")]
+    reasoning_effort: Option<String>,
+
+    /// Extra JSON object merged into every `/chat/completions` body (inline JSON or `@path/to/file.json`).
+    #[arg(long, env = "DSH_RL_EXTRA_BODY")]
+    extra_body: Option<String>,
+
+    /// Model context window limit in tokens (used by `compaction` and `economic_compact`).
+    #[arg(long, env = "DSH_RL_CONTEXT_WINDOW", default_value_t = 200_000)]
+    context_window: u64,
+
+    /// Optional explicit compaction trigger token threshold (overrides ratio of `--context-window`).
+    #[arg(long)]
+    compaction_trigger_tokens: Option<u64>,
+
+    /// Keep earlier-turn `reasoning_content` across new user turns instead of clearing it.
+    #[arg(long, default_value_t = false)]
+    no_clear_thinking_on_new_turn: bool,
+
+    /// Total retry wait budget in seconds for transient upstream 408/429/5xx/network errors (excluded from active wall timeout).
+    #[arg(long, env = "DSH_RL_UPSTREAM_WAIT_BUDGET_SEC", default_value_t = 3600)]
+    upstream_wait_budget_sec: u64,
+
+    /// Force direct connections bypassing HTTP_PROXY/HTTPS_PROXY (loopback & RFC1918 private endpoints bypass automatically).
+    #[arg(long, env = "DSH_RL_NO_PROXY", default_value_t = false)]
+    no_proxy: bool,
+
+    /// Enable closed-book benchmark anti-cheat rules in `admission` (`git reflog/fsck/log --all`, `/tmp/setup_patch.diff`, `/app/.oracle`).
+    #[arg(long, env = "DSH_RL_CLOSED_BOOK_MODE", default_value_t = false)]
+    closed_book_mode: bool,
+
+    /// Enable strict RL resource hygiene rules in `admission` (`xargs -P 0/16+`, unquoted `pip/uv install >=`).
+    #[arg(long, env = "DSH_RL_STRICT_RL_HYGIENE", default_value_t = false)]
+    strict_rl_hygiene: bool,
+
+    /// Optional append-only JSONL path for SoL-Pi `EfficiencyLedger` telemetry.
+    #[arg(long)]
+    ledger_path: Option<PathBuf>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -133,7 +186,7 @@ enum Commands {
         #[arg(long, default_value = ".")]
         cwd: PathBuf,
 
-        /// Scratch directory for spill files and background job logs.
+        /// Scratch directory for spill files, observation pack objects, and background job logs.
         #[arg(long)]
         scratch_dir: Option<PathBuf>,
 
@@ -157,15 +210,11 @@ enum Commands {
         #[arg(long)]
         seed: Option<u64>,
 
-        /// Optional reasoning effort (`low`, `medium`, `high`).
-        #[arg(long)]
-        reasoning_effort: Option<String>,
-
         /// Maximum assistant steps per rollout.
         #[arg(long, default_value_t = 64)]
         max_steps: u32,
 
-        /// Maximum wall-clock duration in milliseconds.
+        /// Maximum active wall-clock duration in milliseconds (excludes upstream retry waits).
         #[arg(long, default_value_t = 600_000)]
         max_wall_ms: u64,
 
@@ -219,6 +268,10 @@ enum Commands {
         #[arg(long, default_value_t = 0.7)]
         temperature: f32,
 
+        /// Max output tokens per step.
+        #[arg(long, default_value_t = 8192)]
+        max_tokens: u32,
+
         /// Maximum assistant steps per rollout.
         #[arg(long, default_value_t = 64)]
         max_steps: u32,
@@ -261,6 +314,10 @@ enum Commands {
         #[arg(long, default_value_t = 0.7)]
         temperature: f32,
 
+        /// Max output tokens per step.
+        #[arg(long, default_value_t = 8192)]
+        max_tokens: u32,
+
         /// Maximum assistant steps per branch.
         #[arg(long, default_value_t = 64)]
         max_steps: u32,
@@ -296,7 +353,7 @@ enum Commands {
         output: Option<PathBuf>,
     },
 
-    /// List all individually toggleable built-in tool groups, Tier A, and Tier B plugins (for RL ablations).
+    /// List all individually toggleable built-in tool groups, Tier A, Tier B, and SoL-Pi plugins (for RL ablations).
     Plugins {
         /// Emit machine-readable JSON catalog.
         #[arg(long, default_value_t = false)]
@@ -306,8 +363,9 @@ enum Commands {
 
 struct RuntimeBundle {
     runner: AgentRunner,
-    _builtin: BuiltinToolsHandles,
+    builtin: BuiltinToolsHandles,
     tier_b: Option<TierBHandles>,
+    ledger: EfficiencyLedger,
     scratch_dir: PathBuf,
     cleanup_scratch: bool,
 }
@@ -317,10 +375,66 @@ impl RuntimeBundle {
         if let Some(tb) = self.tier_b {
             tb.shutdown().await;
         }
-        drop(self._builtin);
+        self.builtin.jobs.kill_all_sync();
+        drop(self.builtin);
         if self.cleanup_scratch {
             let _ = tokio::fs::remove_dir_all(&self.scratch_dir).await;
         }
+    }
+}
+
+fn spawn_signal_watcher() -> watch::Receiver<bool> {
+    let (tx, rx) = watch::channel(false);
+    tokio::spawn(async move {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            let mut sigterm = signal(SignalKind::terminate()).ok();
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = async {
+                    if let Some(ref mut s) = sigterm {
+                        s.recv().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {}
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+        let _ = tx.send(true);
+    });
+    rx
+}
+
+fn parse_extra_body(spec: Option<&str>) -> Result<serde_json::Map<String, Value>> {
+    let Some(raw) = spec.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(serde_json::Map::new());
+    };
+    let text = if let Some(path) = raw.strip_prefix('@') {
+        std::fs::read_to_string(path)
+            .with_context(|| format!("failed to read --extra-body file {:?}", path))?
+    } else {
+        raw.to_string()
+    };
+    let val: Value = serde_json::from_str(&text)
+        .with_context(|| "invalid JSON object for --extra-body")?;
+    let Some(map) = val.as_object() else {
+        bail!("--extra-body must be a JSON object, got {val}");
+    };
+    Ok(map.clone())
+}
+
+fn build_client_options(endpoint: &SharedEndpointArgs) -> OpenAiCompatClientOptions {
+    OpenAiCompatClientOptions {
+        no_proxy: endpoint.no_proxy,
+        retry: UpstreamRetryConfig {
+            wait_budget: Duration::from_secs(endpoint.upstream_wait_budget_sec),
+            ..UpstreamRetryConfig::default()
+        },
     }
 }
 
@@ -348,6 +462,53 @@ fn build_backend(spec: &str) -> Result<Arc<dyn ExecutionBackend>> {
     bail!("unsupported backend spec {spec:?}; expected `local`, `docker:<name>`, or `exec-agent:<uds>`")
 }
 
+/// Guard against running host-local filesystem tools (`search`, `code_structure`, `ptc`, `skills`,
+/// `jobs`, `apply_patch`, `fs`) when `--backend docker:<container>` is selected from the host.
+fn validate_backend_isolation(
+    backend: &dyn ExecutionBackend,
+    switches: &PluginSwitchSet,
+    allow_unsafe: bool,
+) -> Result<()> {
+    if !backend.is_remote_isolated() || allow_unsafe {
+        return Ok(());
+    }
+    let mut host_fs_plugins = Vec::new();
+    if switches.fs {
+        host_fs_plugins.push("fs");
+    }
+    if switches.apply_patch {
+        host_fs_plugins.push("apply_patch");
+    }
+    if switches.search {
+        host_fs_plugins.push("search");
+    }
+    if switches.jobs {
+        host_fs_plugins.push("jobs");
+    }
+    if switches.code_structure {
+        host_fs_plugins.push("code_structure");
+    }
+    if switches.ptc {
+        host_fs_plugins.push("ptc");
+    }
+    if switches.skills {
+        host_fs_plugins.push("skills");
+    }
+    if switches.action_fusion {
+        host_fs_plugins.push("action_fusion");
+    }
+    if !host_fs_plugins.is_empty() {
+        bail!(
+            "refusing to run host-local tools [{}] with remote backend `{}` to prevent host filesystem breakout. \
+             Recommended: mount the static musl `dsh-rl` binary inside the container and run with `--backend local` \
+             (or disable those plugins / pass `--allow-unsafe-host-fs-tools` if intentional).",
+            host_fs_plugins.join(", "),
+            backend.name()
+        );
+    }
+    Ok(())
+}
+
 fn load_mcp_servers(path: Option<&Path>) -> Result<Vec<McpServerConfig>> {
     let Some(p) = path else {
         return Ok(Vec::new());
@@ -364,12 +525,14 @@ type LlmClientMap = Arc<Mutex<HashMap<(String, String), Arc<dyn LlmClient>>>>;
 #[derive(Clone)]
 struct LlmPool {
     clients: LlmClientMap,
+    options: OpenAiCompatClientOptions,
 }
 
 impl LlmPool {
-    fn new() -> Self {
+    fn new(options: OpenAiCompatClientOptions) -> Self {
         Self {
             clients: Arc::new(Mutex::new(HashMap::new())),
+            options,
         }
     }
 
@@ -381,7 +544,11 @@ impl LlmPool {
                 return Ok(c.clone());
             }
         }
-        let client: Arc<dyn LlmClient> = Arc::new(OpenAiCompatClient::new(base_url, api_key)?);
+        let client: Arc<dyn LlmClient> = Arc::new(OpenAiCompatClient::new_with_options(
+            base_url,
+            api_key,
+            self.options.clone(),
+        )?);
         let mut guard = self.clients.lock().unwrap();
         Ok(guard.entry(key).or_insert_with(|| client.clone()).clone())
     }
@@ -402,6 +569,7 @@ fn resolve_plugin_switches(
     defaults: &SharedEndpointArgs,
     enable_tier_a: Option<bool>,
     enable_tier_b: Option<bool>,
+    enable_sol_pi: Option<bool>,
     hybrid_ptc: Option<bool>,
     rpc_plugins: &BTreeMap<String, bool>,
     rpc_disable: &[String],
@@ -411,6 +579,7 @@ fn resolve_plugin_switches(
     switches.apply_tier_flags(
         enable_tier_a.unwrap_or(!defaults.disable_tier_a),
         enable_tier_b.unwrap_or(!defaults.disable_tier_b),
+        enable_sol_pi.unwrap_or(!defaults.disable_sol_pi),
         Some(hybrid_ptc.unwrap_or(!defaults.no_hybrid_ptc)),
     );
     let file_map = load_plugins_config(defaults.plugins_config.as_deref())?;
@@ -419,18 +588,31 @@ fn resolve_plugin_switches(
     Ok(switches)
 }
 
-fn attach_ablation_metadata(metadata: Value, switches: &PluginSwitchSet) -> Value {
+fn attach_episode_metadata(
+    metadata: Value,
+    switches: &PluginSwitchSet,
+    ledger: &EfficiencyLedger,
+) -> Value {
     let ablation = json!({
         "active_plugins": switches.active_plugins(),
         "disabled_plugins": switches.disabled_plugins(),
     });
+    let efficiency = ledger.summary_json();
     match metadata {
-        Value::Null => json!({ "ablation": ablation }),
+        Value::Null => json!({
+            "ablation": ablation,
+            "efficiency_ledger": efficiency,
+        }),
         Value::Object(mut map) => {
             map.insert("ablation".to_string(), ablation);
+            map.insert("efficiency_ledger".to_string(), efficiency);
             Value::Object(map)
         }
-        other => json!({ "user_metadata": other, "ablation": ablation }),
+        other => json!({
+            "user_metadata": other,
+            "ablation": ablation,
+            "efficiency_ledger": efficiency,
+        }),
     }
 }
 
@@ -443,6 +625,10 @@ async fn build_episode_runtime(
     mcp_servers: Vec<McpServerConfig>,
     goal: Option<String>,
     goal_max_rounds: u32,
+    compaction_trigger_tokens: Option<u64>,
+    closed_book_mode: bool,
+    strict_rl_hygiene: bool,
+    ledger_path: Option<PathBuf>,
     scratch_dir: PathBuf,
     cleanup_scratch: bool,
 ) -> Result<RuntimeBundle> {
@@ -459,15 +645,26 @@ async fn build_episode_runtime(
     };
     let builtin = register_builtin_tools_with_config(&mut registry, &builtin_cfg);
 
+    // Register SoL-Pi modules first so `evidence_reducer` precedes `observation_pack`
+    // and `economic_compact` provides its controller to `CompactionPlugin`.
+    let mut sol_pi_cfg = SolPiConfig::default();
+    sol_pi_cfg.ledger.path = ledger_path;
+    switches.apply_to_sol_pi(&mut sol_pi_cfg);
+    let sol_pi_handles = register_sol_pi(&mut registry, registry_handle.clone(), sol_pi_cfg);
+
     let mut ta_cfg = TierAConfig::default();
+    ta_cfg.admission.closed_book_mode = closed_book_mode;
+    ta_cfg.admission.strict_rl_hygiene = strict_rl_hygiene;
+    ta_cfg.compaction.trigger_tokens = compaction_trigger_tokens;
     switches.apply_to_tier_a(&mut ta_cfg);
     let todos = builtin.todos.clone();
     let todo_provider = Arc::new(move || todos.snapshot_lines());
-    register_tier_a(
+    register_tier_a_with_economic_gate(
         &mut registry,
         registry_handle.clone(),
         ta_cfg,
         Some(todo_provider),
+        sol_pi_handles.economic_controller,
     );
 
     let mut tb_cfg = TierBConfig {
@@ -486,8 +683,9 @@ async fn build_episode_runtime(
 
     Ok(RuntimeBundle {
         runner,
-        _builtin: builtin,
+        builtin,
         tier_b,
+        ledger: sol_pi_handles.ledger,
         scratch_dir,
         cleanup_scratch,
     })
@@ -512,6 +710,10 @@ struct BatchInputLine {
     goal: Option<String>,
     #[serde(default)]
     seed: Option<u64>,
+    #[serde(default)]
+    reasoning_effort: Option<String>,
+    #[serde(default)]
+    extra_body: serde_json::Map<String, Value>,
     #[serde(default)]
     plugins: BTreeMap<String, bool>,
     #[serde(default)]
@@ -578,13 +780,27 @@ struct RpcRolloutParams {
     #[serde(default)]
     logprobs: Option<bool>,
     #[serde(default)]
+    top_logprobs: Option<u32>,
+    #[serde(default)]
     return_token_ids: Option<bool>,
+    #[serde(default)]
+    context_window: Option<u64>,
+    #[serde(default)]
+    compaction_trigger_tokens: Option<u64>,
+    #[serde(default)]
+    clear_thinking_on_new_turn: Option<bool>,
     #[serde(default)]
     enable_tier_a: Option<bool>,
     #[serde(default)]
     enable_tier_b: Option<bool>,
     #[serde(default)]
+    enable_sol_pi: Option<bool>,
+    #[serde(default)]
     hybrid_ptc: Option<bool>,
+    #[serde(default)]
+    closed_book_mode: Option<bool>,
+    #[serde(default)]
+    strict_rl_hygiene: Option<bool>,
     #[serde(default)]
     plugins: BTreeMap<String, bool>,
     #[serde(default)]
@@ -635,18 +851,9 @@ async fn handle_rpc_request(
                 let is_fork = req.method == "rollout.fork";
                 let params: RpcRolloutParams = serde_json::from_value(req.params)
                     .context("invalid rollout RPC params")?;
-                let base_url = params
-                    .base_url
-                    .as_deref()
-                    .unwrap_or(&defaults.base_url);
-                let api_key = params
-                    .api_key
-                    .as_deref()
-                    .unwrap_or(&defaults.api_key);
-                let model = params
-                    .model
-                    .clone()
-                    .unwrap_or_else(|| defaults.model.clone());
+                let base_url = params.base_url.as_deref().unwrap_or(&defaults.base_url);
+                let api_key = params.api_key.as_deref().unwrap_or(&defaults.api_key);
+                let model = params.model.clone().unwrap_or_else(|| defaults.model.clone());
                 let llm = pool.get_or_create(base_url, api_key)?;
 
                 let session_id = params
@@ -663,11 +870,23 @@ async fn handle_rpc_request(
                     defaults,
                     params.enable_tier_a,
                     params.enable_tier_b,
+                    params.enable_sol_pi,
                     params.hybrid_ptc,
                     &params.plugins,
                     &params.disable_plugins,
                     &params.enable_plugins,
                 )?;
+                validate_backend_isolation(
+                    backend.as_ref(),
+                    &switches,
+                    defaults.allow_unsafe_host_fs_tools,
+                )?;
+
+                let mut extra_body = parse_extra_body(defaults.extra_body.as_deref())?;
+                for (k, v) in params.extra_body {
+                    extra_body.insert(k, v);
+                }
+
                 let bundle = build_episode_runtime(
                     llm,
                     backend,
@@ -676,11 +895,18 @@ async fn handle_rpc_request(
                     default_mcp,
                     params.goal,
                     params.goal_max_rounds.unwrap_or(8),
+                    params
+                        .compaction_trigger_tokens
+                        .or(defaults.compaction_trigger_tokens),
+                    params.closed_book_mode.unwrap_or(defaults.closed_book_mode),
+                    params.strict_rl_hygiene.unwrap_or(defaults.strict_rl_hygiene),
+                    defaults.ledger_path.clone(),
                     scratch_dir.clone(),
                     true,
                 )
                 .await?;
 
+                let user_meta = params.metadata;
                 let cfg = RolloutConfig {
                     session_id,
                     model,
@@ -693,12 +919,19 @@ async fn handle_rpc_request(
                     top_p: params.top_p,
                     max_tokens: params.max_tokens.or(Some(8192)),
                     seed: params.seed,
-                    reasoning_effort: params.reasoning_effort,
+                    reasoning_effort: params
+                        .reasoning_effort
+                        .or_else(|| defaults.reasoning_effort.clone()),
                     stream: params.stream.unwrap_or(!defaults.no_stream),
                     logprobs: params.logprobs.unwrap_or(!defaults.no_logprobs),
+                    top_logprobs: params.top_logprobs.or(defaults.top_logprobs),
                     return_token_ids: params
                         .return_token_ids
                         .unwrap_or(!defaults.no_return_token_ids),
+                    context_window: params.context_window.unwrap_or(defaults.context_window),
+                    clear_thinking_on_new_turn: params
+                        .clear_thinking_on_new_turn
+                        .unwrap_or(!defaults.no_clear_thinking_on_new_turn),
                     budget: RolloutBudget {
                         max_steps: params.max_steps.unwrap_or(64),
                         max_total_tokens: params.max_total_tokens.unwrap_or(1_000_000),
@@ -709,8 +942,8 @@ async fn handle_rpc_request(
                     delegation_depth: 0,
                     max_delegation_depth: 2,
                     env: params.env,
-                    extra_body: params.extra_body,
-                    metadata: attach_ablation_metadata(params.metadata, &switches),
+                    extra_body,
+                    metadata: Value::Null,
                 };
 
                 let traj_res = if is_fork {
@@ -733,8 +966,10 @@ async fn handle_rpc_request(
                     bundle.runner.run(cfg, &params.prompt).await
                 };
 
+                let ledger = bundle.ledger.clone();
                 bundle.shutdown().await;
-                let traj = traj_res?;
+                let mut traj = traj_res?;
+                traj.metadata = attach_episode_metadata(user_meta, &switches, &ledger);
                 Ok(serde_json::to_value(traj)?)
             }
             other => bail!("unknown RPC method: {other}"),
@@ -851,9 +1086,10 @@ fn export_log_to_verl(path: &Path) -> Result<VerlTrajectoryRecord> {
             "assistant/message" => {
                 steps += 1;
                 if let Some(u) = ev.data.get("usage")
-                    && let Ok(parsed) = serde_json::from_value::<TokenUsage>(u.clone()) {
-                        usage.add_assign(&parsed);
-                    }
+                    && let Ok(parsed) = serde_json::from_value::<TokenUsage>(u.clone())
+                {
+                    usage.add_assign(&parsed);
+                }
                 if let Some(arr) = ev.data.get("content").and_then(|c| c.as_array()) {
                     let has_tool = arr
                         .iter()
@@ -872,9 +1108,10 @@ fn export_log_to_verl(path: &Path) -> Result<VerlTrajectoryRecord> {
             }
             "turn/end" => {
                 if let Some(sr) = ev.data.get("stopReason")
-                    && let Ok(parsed) = serde_json::from_value::<RolloutStopReason>(sr.clone()) {
-                        stop_reason = parsed;
-                    }
+                    && let Ok(parsed) = serde_json::from_value::<RolloutStopReason>(sr.clone())
+                {
+                    stop_reason = parsed;
+                }
             }
             _ => {}
         }
@@ -928,7 +1165,6 @@ async fn main() -> Result<()> {
             top_p,
             max_tokens,
             seed,
-            reasoning_effort,
             max_steps,
             max_wall_ms,
             max_total_tokens,
@@ -946,8 +1182,11 @@ async fn main() -> Result<()> {
 
             let backend = build_backend(&endpoint.backend)?;
             let mcp_servers = load_mcp_servers(endpoint.mcp_config.as_deref())?;
-            let llm: Arc<dyn LlmClient> =
-                Arc::new(OpenAiCompatClient::new(&endpoint.base_url, &endpoint.api_key)?);
+            let llm: Arc<dyn LlmClient> = Arc::new(OpenAiCompatClient::new_with_options(
+                &endpoint.base_url,
+                &endpoint.api_key,
+                build_client_options(&endpoint),
+            )?);
 
             let session_id = format!("session-{}", uuid::Uuid::new_v4());
             let (scratch, cleanup_scratch) = match scratch_dir {
@@ -960,10 +1199,19 @@ async fn main() -> Result<()> {
                 None,
                 None,
                 None,
+                None,
                 &BTreeMap::new(),
                 &[],
                 &[],
             )?;
+            validate_backend_isolation(
+                backend.as_ref(),
+                &switches,
+                endpoint.allow_unsafe_host_fs_tools,
+            )?;
+            let extra_body = parse_extra_body(endpoint.extra_body.as_deref())?;
+            let cancel_rx = spawn_signal_watcher();
+
             let bundle = build_episode_runtime(
                 llm,
                 backend,
@@ -972,6 +1220,10 @@ async fn main() -> Result<()> {
                 mcp_servers,
                 goal,
                 goal_max_rounds,
+                endpoint.compaction_trigger_tokens,
+                endpoint.closed_book_mode,
+                endpoint.strict_rl_hygiene,
+                endpoint.ledger_path,
                 scratch.clone(),
                 cleanup_scratch,
             )
@@ -987,10 +1239,13 @@ async fn main() -> Result<()> {
                 top_p,
                 max_tokens: Some(max_tokens),
                 seed,
-                reasoning_effort,
+                reasoning_effort: endpoint.reasoning_effort,
                 stream: !endpoint.no_stream,
                 logprobs: !endpoint.no_logprobs,
+                top_logprobs: endpoint.top_logprobs,
                 return_token_ids: !endpoint.no_return_token_ids,
+                context_window: endpoint.context_window,
+                clear_thinking_on_new_turn: !endpoint.no_clear_thinking_on_new_turn,
                 budget: RolloutBudget {
                     max_steps,
                     max_total_tokens,
@@ -1001,20 +1256,26 @@ async fn main() -> Result<()> {
                 delegation_depth: 0,
                 max_delegation_depth: 2,
                 env: HashMap::new(),
-                extra_body: serde_json::Map::new(),
-                metadata: attach_ablation_metadata(Value::Null, &switches),
+                extra_body,
+                metadata: Value::Null,
             };
 
-            let traj_res = bundle.runner.run(cfg, &prompt_text).await;
+            let traj_res = bundle
+                .runner
+                .run_cancellable(cfg, &prompt_text, cancel_rx)
+                .await;
+            let ledger = bundle.ledger.clone();
             bundle.shutdown().await;
-            let traj = traj_res?;
+            let mut traj = traj_res?;
+            traj.metadata = attach_episode_metadata(Value::Null, &switches, &ledger);
 
             let serialized = serde_json::to_string_pretty(&traj)?;
             if let Some(out_path) = verl_out {
                 if let Some(parent) = out_path.parent()
-                    && !parent.as_os_str().is_empty() {
-                        std::fs::create_dir_all(parent)?;
-                    }
+                    && !parent.as_os_str().is_empty()
+                {
+                    std::fs::create_dir_all(parent)?;
+                }
                 std::fs::write(&out_path, format!("{serialized}\n"))?;
             } else {
                 println!("{serialized}");
@@ -1029,6 +1290,7 @@ async fn main() -> Result<()> {
             session_dir,
             concurrency,
             temperature,
+            max_tokens,
             max_steps,
         } => {
             let file = File::open(&input)
@@ -1045,9 +1307,10 @@ async fn main() -> Result<()> {
             }
 
             if let Some(parent) = output.parent()
-                && !parent.as_os_str().is_empty() {
-                    std::fs::create_dir_all(parent)?;
-                }
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent)?;
+            }
             if let Some(ref sd) = session_dir {
                 std::fs::create_dir_all(sd)?;
             }
@@ -1062,10 +1325,15 @@ async fn main() -> Result<()> {
 
             let backend = build_backend(&endpoint.backend)?;
             let mcp_servers = load_mcp_servers(endpoint.mcp_config.as_deref())?;
-            let llm: Arc<dyn LlmClient> =
-                Arc::new(OpenAiCompatClient::new(&endpoint.base_url, &endpoint.api_key)?);
+            let base_extra_body = parse_extra_body(endpoint.extra_body.as_deref())?;
+            let llm: Arc<dyn LlmClient> = Arc::new(OpenAiCompatClient::new_with_options(
+                &endpoint.base_url,
+                &endpoint.api_key,
+                build_client_options(&endpoint),
+            )?);
             let sem = Arc::new(Semaphore::new(concurrency.max(1)));
             let ep = Arc::new(endpoint);
+            let cancel_rx = spawn_signal_watcher();
 
             let mut handles = Vec::with_capacity(jobs.len());
             for item in jobs {
@@ -1077,6 +1345,11 @@ async fn main() -> Result<()> {
                 let default_cwd = cwd.clone();
                 let sdir = session_dir.clone();
                 let out_f = out_file.clone();
+                let mut extra_body = base_extra_body.clone();
+                for (k, v) in item.extra_body {
+                    extra_body.insert(k, v);
+                }
+                let cancel = cancel_rx.clone();
 
                 handles.push(tokio::spawn(async move {
                     let _permit = permit;
@@ -1093,9 +1366,15 @@ async fn main() -> Result<()> {
                         None,
                         None,
                         None,
+                        None,
                         &item.plugins,
                         &item.disable_plugins,
                         &item.enable_plugins,
+                    )?;
+                    validate_backend_isolation(
+                        backend.as_ref(),
+                        &switches,
+                        ep.allow_unsafe_host_fs_tools,
                     )?;
                     let bundle = build_episode_runtime(
                         llm,
@@ -1105,11 +1384,16 @@ async fn main() -> Result<()> {
                         mcp,
                         item.goal,
                         8,
+                        ep.compaction_trigger_tokens,
+                        ep.closed_book_mode,
+                        ep.strict_rl_hygiene,
+                        ep.ledger_path.clone(),
                         scratch.clone(),
                         true,
                     )
                     .await?;
 
+                    let user_meta = item.metadata;
                     let cfg = RolloutConfig {
                         session_id,
                         model: ep.model.clone(),
@@ -1120,12 +1404,17 @@ async fn main() -> Result<()> {
                             .unwrap_or_else(|| DEFAULT_SYSTEM_PROMPT.to_string()),
                         temperature: Some(temperature),
                         top_p: None,
-                        max_tokens: Some(8192),
+                        max_tokens: Some(max_tokens),
                         seed: item.seed,
-                        reasoning_effort: None,
+                        reasoning_effort: item
+                            .reasoning_effort
+                            .or_else(|| ep.reasoning_effort.clone()),
                         stream: !ep.no_stream,
                         logprobs: !ep.no_logprobs,
+                        top_logprobs: ep.top_logprobs,
                         return_token_ids: !ep.no_return_token_ids,
+                        context_window: ep.context_window,
+                        clear_thinking_on_new_turn: !ep.no_clear_thinking_on_new_turn,
                         budget: RolloutBudget {
                             max_steps,
                             ..Default::default()
@@ -1134,16 +1423,19 @@ async fn main() -> Result<()> {
                         delegation_depth: 0,
                         max_delegation_depth: 2,
                         env: HashMap::new(),
-                        extra_body: serde_json::Map::new(),
-                        metadata: attach_ablation_metadata(item.metadata, &switches),
+                        extra_body,
+                        metadata: Value::Null,
                     };
 
-                    let res = bundle.runner.run(cfg, &item.prompt).await;
+                    let res = bundle.runner.run_cancellable(cfg, &item.prompt, cancel).await;
+                    let ledger = bundle.ledger.clone();
                     bundle.shutdown().await;
-                    let traj = res?;
+                    let mut traj = res?;
+                    traj.metadata = attach_episode_metadata(user_meta, &switches, &ledger);
                     let line = serde_json::to_string(&traj)?;
                     let mut f = out_f.lock().unwrap();
                     writeln!(f, "{line}")?;
+                    f.flush()?;
                     Ok::<(), anyhow::Error>(())
                 }));
             }
@@ -1166,12 +1458,14 @@ async fn main() -> Result<()> {
             output,
             session_dir,
             temperature,
+            max_tokens,
             max_steps,
         } => {
             if let Some(p) = output.parent()
-                && !p.as_os_str().is_empty() {
-                    std::fs::create_dir_all(p)?;
-                }
+                && !p.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(p)?;
+            }
             if let Some(ref sd) = session_dir {
                 std::fs::create_dir_all(sd)?;
             }
@@ -1185,9 +1479,14 @@ async fn main() -> Result<()> {
 
             let backend = build_backend(&endpoint.backend)?;
             let mcp_servers = load_mcp_servers(endpoint.mcp_config.as_deref())?;
-            let llm: Arc<dyn LlmClient> =
-                Arc::new(OpenAiCompatClient::new(&endpoint.base_url, &endpoint.api_key)?);
+            let extra_body = parse_extra_body(endpoint.extra_body.as_deref())?;
+            let llm: Arc<dyn LlmClient> = Arc::new(OpenAiCompatClient::new_with_options(
+                &endpoint.base_url,
+                &endpoint.api_key,
+                build_client_options(&endpoint),
+            )?);
             let ep = Arc::new(endpoint);
+            let cancel_rx = spawn_signal_watcher();
 
             let mut handles = Vec::with_capacity(branches);
             for branch_idx in 0..branches {
@@ -1200,10 +1499,11 @@ async fn main() -> Result<()> {
                 let cont = continuation_prompt.clone();
                 let sdir = session_dir.clone();
                 let out_f = out_file.clone();
+                let extra = extra_body.clone();
+                let cancel = cancel_rx.clone();
 
                 handles.push(tokio::spawn(async move {
-                    let session_id =
-                        format!("fork-{branch_idx}-{}", uuid::Uuid::new_v4());
+                    let session_id = format!("fork-{branch_idx}-{}", uuid::Uuid::new_v4());
                     let scratch = default_ephemeral_scratch(&session_id);
                     let session_log_path = sdir
                         .as_ref()
@@ -1214,9 +1514,15 @@ async fn main() -> Result<()> {
                         None,
                         None,
                         None,
+                        None,
                         &BTreeMap::new(),
                         &[],
                         &[],
+                    )?;
+                    validate_backend_isolation(
+                        backend.as_ref(),
+                        &switches,
+                        ep.allow_unsafe_host_fs_tools,
                     )?;
                     let bundle = build_episode_runtime(
                         llm,
@@ -1226,6 +1532,10 @@ async fn main() -> Result<()> {
                         mcp,
                         None,
                         8,
+                        ep.compaction_trigger_tokens,
+                        ep.closed_book_mode,
+                        ep.strict_rl_hygiene,
+                        ep.ledger_path.clone(),
                         scratch.clone(),
                         true,
                     )
@@ -1239,12 +1549,15 @@ async fn main() -> Result<()> {
                         system_prompt: DEFAULT_SYSTEM_PROMPT.to_string(),
                         temperature: Some(temperature),
                         top_p: None,
-                        max_tokens: Some(8192),
+                        max_tokens: Some(max_tokens),
                         seed: None,
-                        reasoning_effort: None,
+                        reasoning_effort: ep.reasoning_effort.clone(),
                         stream: !ep.no_stream,
                         logprobs: !ep.no_logprobs,
+                        top_logprobs: ep.top_logprobs,
                         return_token_ids: !ep.no_return_token_ids,
+                        context_window: ep.context_window,
+                        clear_thinking_on_new_turn: !ep.no_clear_thinking_on_new_turn,
                         budget: RolloutBudget {
                             max_steps,
                             ..Default::default()
@@ -1253,22 +1566,26 @@ async fn main() -> Result<()> {
                         delegation_depth: 0,
                         max_delegation_depth: 2,
                         env: HashMap::new(),
-                        extra_body: serde_json::Map::new(),
-                        metadata: attach_ablation_metadata(
-                            json!({ "branch_index": branch_idx, "fork_seq": at_seq }),
-                            &switches,
-                        ),
+                        extra_body: extra,
+                        metadata: Value::Null,
                     };
 
                     let res = bundle
                         .runner
-                        .fork_and_run(&parent_path, at_seq, cfg, cont.as_deref())
+                        .fork_and_run_cancellable(&parent_path, at_seq, cfg, cont.as_deref(), cancel)
                         .await;
+                    let ledger = bundle.ledger.clone();
                     bundle.shutdown().await;
-                    let traj = res?;
+                    let mut traj = res?;
+                    traj.metadata = attach_episode_metadata(
+                        json!({ "branch_index": branch_idx, "fork_seq": at_seq }),
+                        &switches,
+                        &ledger,
+                    );
                     let line = serde_json::to_string(&traj)?;
                     let mut f = out_f.lock().unwrap();
                     writeln!(f, "{line}")?;
+                    f.flush()?;
                     Ok::<(), anyhow::Error>(())
                 }));
             }
@@ -1286,8 +1603,8 @@ async fn main() -> Result<()> {
         } => {
             let backend = build_backend(&endpoint.backend)?;
             let mcp_servers = load_mcp_servers(endpoint.mcp_config.as_deref())?;
+            let pool = LlmPool::new(build_client_options(&endpoint));
             let defaults = Arc::new(endpoint);
-            let pool = LlmPool::new();
 
             if let Some(sock_path) = socket {
                 #[cfg(unix)]
@@ -1296,9 +1613,10 @@ async fn main() -> Result<()> {
                         let _ = std::fs::remove_file(&sock_path);
                     }
                     if let Some(parent) = sock_path.parent()
-                        && !parent.as_os_str().is_empty() {
-                            std::fs::create_dir_all(parent)?;
-                        }
+                        && !parent.as_os_str().is_empty()
+                    {
+                        std::fs::create_dir_all(parent)?;
+                    }
                     let listener = tokio::net::UnixListener::bind(&sock_path)?;
                     eprintln!("dsh-rl serve-rpc listening on unix://{:?}", sock_path);
                     loop {
@@ -1373,7 +1691,7 @@ async fn main() -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(PLUGIN_CATALOG)?);
             } else {
                 println!(
-                    "{:<16} {:<8} {:<7} {:<30} DESCRIPTION",
+                    "{:<20} {:<8} {:<7} {:<36} DESCRIPTION",
                     "PLUGIN ID", "TIER", "DEFAULT", "TOOLS / HOOKS"
                 );
                 for desc in PLUGIN_CATALOG {
@@ -1383,7 +1701,7 @@ async fn main() -> Result<()> {
                         surface.push(format!("hook:{h}"));
                     }
                     println!(
-                        "{:<16} {:<8} {:<7} {:<30} {}",
+                        "{:<20} {:<8} {:<7} {:<36} {}",
                         desc.id,
                         desc.tier,
                         if desc.default_enabled { "on" } else { "off" },

@@ -18,6 +18,8 @@ use std::sync::Arc;
 use rl_core::{PluginRegistry, RegistryHandle};
 use serde::{Deserialize, Serialize};
 
+use crate::sol_pi::EconomicCompactionController;
+
 pub use admission::{AdmissionConfig, AdmissionPlugin};
 pub use code_structure::{CodeStructureTool, CodeSymbol};
 pub use compaction::{CompactionConfig, CompactionPlugin, TodoProvider};
@@ -76,6 +78,18 @@ pub fn register_tier_a(
     cfg: TierAConfig,
     todo_provider: Option<Arc<dyn Fn() -> Vec<String> + Send + Sync>>,
 ) {
+    register_tier_a_with_economic_gate(registry, registry_handle, cfg, todo_provider, None);
+}
+
+/// Register all enabled Tier A plugins onto `registry`, optionally wiring `economic_gate`
+/// into [`CompactionPlugin`].
+pub fn register_tier_a_with_economic_gate(
+    registry: &mut PluginRegistry,
+    registry_handle: RegistryHandle,
+    cfg: TierAConfig,
+    todo_provider: Option<Arc<dyn Fn() -> Vec<String> + Send + Sync>>,
+    economic_gate: Option<Arc<EconomicCompactionController>>,
+) {
     if cfg.enable_admission {
         registry.register_pre_tool(Arc::new(AdmissionPlugin::new(cfg.admission)));
     }
@@ -95,10 +109,9 @@ pub fn register_tier_a(
     }
 
     if cfg.enable_compaction {
-        registry.register_pre_step(Arc::new(CompactionPlugin::new(
-            cfg.compaction,
-            todo_provider,
-        )));
+        registry.register_pre_step(Arc::new(
+            CompactionPlugin::new(cfg.compaction, todo_provider).with_economic_gate(economic_gate),
+        ));
     }
 
     if cfg.enable_code_structure {

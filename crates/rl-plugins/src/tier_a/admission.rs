@@ -19,10 +19,18 @@ pub struct AdmissionConfig {
     pub max_sleep_secs: u64,
     /// Additional custom regular expressions denied in `bash` commands.
     pub deny_patterns: Vec<String>,
-    /// Block destructive root wipes (`rm -rf /`, `rm -rf /*`, `mkfs.*`, raw `dd` to block devices).
+    /// Block destructive root wipes (`rm -rf /`, `rm -rf /*`, `chmod -R 777 /`, `mkfs.*`, raw `dd` to block devices).
     pub block_destructive_rm: bool,
     /// Block shell fork bombs such as `:(){ :|:& };:`.
     pub block_fork_bomb: bool,
+    /// Block local detached processes (`nohup`, `disown`, `setsid`) in command position (exempting remote wrappers like `ssh`/`docker`).
+    pub block_detached_process: bool,
+    /// Block pattern-based process kills (`pkill`, `killall`).
+    pub block_pattern_kill: bool,
+    /// Block closed-book benchmark leak probes (`git reflog/fsck/worktree/log --all`, `/tmp/setup_patch.diff`, `/app/.oracle`).
+    pub closed_book_mode: bool,
+    /// Enforce strict RL resource hygiene (`xargs -P 0` / `-P >= 16`, unquoted `pip/uv install >=` redirects).
+    pub strict_rl_hygiene: bool,
 }
 
 impl Default for AdmissionConfig {
@@ -32,6 +40,10 @@ impl Default for AdmissionConfig {
             deny_patterns: Vec::new(),
             block_destructive_rm: true,
             block_fork_bomb: true,
+            block_detached_process: true,
+            block_pattern_kill: true,
+            closed_book_mode: false,
+            strict_rl_hygiene: false,
         }
     }
 }
@@ -43,8 +55,16 @@ pub struct AdmissionPlugin {
     polling_loop_re: Regex,
     fork_bomb_res: Vec<Regex>,
     rm_segment_re: Regex,
+    chmod_root_re: Regex,
     mkfs_re: Regex,
     dd_dev_re: Regex,
+    detached_cmd_re: Regex,
+    remote_wrapper_re: Regex,
+    pattern_kill_re: Regex,
+    xargs_procs_re: Regex,
+    pip_install_re: Regex,
+    closed_book_git_re: Regex,
+    closed_book_path_re: Regex,
     custom_deny_res: Vec<(String, Regex)>,
 }
 
@@ -90,12 +110,45 @@ impl AdmissionPlugin {
             ],
             rm_segment_re: Regex::new(r"(?:^|[;&|\n]\s*)(?:sudo\s+)?rm\b([^;&|\n]*)")
                 .expect("valid rm regex"),
+            chmod_root_re: Regex::new(
+                r"(?:^|[;&|\n]\s*)(?:sudo\s+)?chmod\b[^;&|\n]*(?:-R|--recursive)\b[^;&|\n]*\b777\b[^;&|\n]*\s+/(?:\s|$|[;&|\n])",
+            )
+            .expect("valid chmod root regex"),
             mkfs_re: Regex::new(r"(?:^|[;&|\n]\s*)(?:sudo\s+)?mkfs(?:\.[A-Za-z0-9_+-]+)?\b")
                 .expect("valid mkfs regex"),
             dd_dev_re: Regex::new(
                 r"\bdd\b[^;&|\n]*\bof=/dev/(?:sd[a-z]\d*|nvme\d+n\d+(?:p\d+)?|hd[a-z]\d*|vd[a-z]\d*|xvd[a-z]\d*|disk\d+)",
             )
             .expect("valid dd block device regex"),
+            // Match `nohup`/`disown`/`setsid` strictly in command position (start, `; & | \n`,
+            // or after `then`/`do`/`else`/`exec` + optional env assignments) so `grep "nohup"`
+            // or heredoc text is never blocked.
+            detached_cmd_re: Regex::new(
+                r"(?:^|[;&|\n]|\bthen\b|\bdo\b|\belse\b|\bexec\b)\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*\b(?:nohup|disown|setsid)\b",
+            )
+            .expect("valid detached command regex"),
+            remote_wrapper_re: Regex::new(
+                r"\b(?:ssh|kubectl|oc|docker|podman|gcloud|srun|ray)\b",
+            )
+            .expect("valid remote wrapper regex"),
+            pattern_kill_re: Regex::new(
+                r"(?:^|[;&|\n]\s*)(?:sudo\s+)?(?:pkill|killall)\b",
+            )
+            .expect("valid pattern kill regex"),
+            xargs_procs_re: Regex::new(
+                r"\bxargs\b[^;&|\n]*(?:-P\s*(?P<p1>\d+)|--max-procs(?:=|\s+)(?P<p2>\d+))",
+            )
+            .expect("valid xargs procs regex"),
+            pip_install_re: Regex::new(r"(?:^|[;&|\n]\s*)(?:pip3?|uv)\s+(?:pip\s+)?install\b")
+                .expect("valid pip install regex"),
+            closed_book_git_re: Regex::new(
+                r"\bgit\b(?:\s+(?:-[Cc]\s+\S+|--git-dir(?:=|\s+)\S+|--work-tree(?:=|\s+)\S+))*\s+(?:reflog|fsck|worktree|log\b[^;&|\n]*(?:--all\b|--branches(?:=\S+)?|--tags(?:=\S+)?))",
+            )
+            .expect("valid closed book git regex"),
+            closed_book_path_re: Regex::new(
+                r#"(?:^|[\s'"`(=:<])(?:/tmp/setup_patch\.diff|/app/\.oracle)(?:/|$|[\s'"`),;:])"#,
+            )
+            .expect("valid closed book path regex"),
             custom_deny_res,
         }
     }
@@ -109,9 +162,56 @@ impl AdmissionPlugin {
         }
 
         if self.config.block_destructive_rm
-            && let Some(reason) = self.check_destructive(command) {
-                return PreToolDecision::Deny { reason };
+            && let Some(reason) = self.check_destructive(command)
+        {
+            return PreToolDecision::Deny { reason };
+        }
+
+        if self.config.block_pattern_kill && self.pattern_kill_re.is_match(command) {
+            return PreToolDecision::Deny {
+                reason: "Pattern-based process kill (`pkill`/`killall`) is blocked; locate the exact PID with `pgrep -a` and kill it directly.".to_string(),
+            };
+        }
+
+        if self.config.block_detached_process
+            && self.detached_cmd_re.is_match(command)
+            && !self.remote_wrapper_re.is_match(command)
+        {
+            return PreToolDecision::Deny {
+                reason: "Detaching a local process (`nohup`/`disown`/`setsid`) is blocked; use `bash` with `run_in_background: true` instead.".to_string(),
+            };
+        }
+
+        if self.config.closed_book_mode {
+            if self.closed_book_git_re.is_match(command) {
+                return PreToolDecision::Deny {
+                    reason: "Closed-book mode blocks `git reflog`/`fsck`/`worktree`/`log --all|--branches|--tags` to prevent benchmark leakage.".to_string(),
+                };
             }
+            if self.closed_book_path_re.is_match(command) {
+                return PreToolDecision::Deny {
+                    reason: "Closed-book mode blocks reading `/tmp/setup_patch.diff` or `/app/.oracle`.".to_string(),
+                };
+            }
+        }
+
+        if self.config.strict_rl_hygiene {
+            if self.pip_install_re.is_match(command) && has_unquoted_version_redirect(command) {
+                return PreToolDecision::Deny {
+                    reason: "Unquoted package version specifier (`pkg>=1.0`) redirects output to a stray file; quote specifiers (e.g. `\"pkg>=1.0\"`).".to_string(),
+                };
+            }
+            for caps in self.xargs_procs_re.captures_iter(command) {
+                let raw_n = caps.name("p1").or_else(|| caps.name("p2")).map(|m| m.as_str());
+                if let Some(Ok(n)) = raw_n.map(str::parse::<u32>)
+                    && (n == 0 || n >= 16)
+                {
+                    return PreToolDecision::Deny {
+                        reason: format!("Unbounded `xargs -P {n}` risks resource exhaustion in RL sandboxes; cap parallelism below 16."),
+                    };
+                }
+            }
+        }
 
         if self.polling_loop_re.is_match(command) {
             return PreToolDecision::Deny {
@@ -171,6 +271,12 @@ impl AdmissionPlugin {
     }
 
     fn check_destructive(&self, command: &str) -> Option<String> {
+        if self.chmod_root_re.is_match(command) {
+            return Some(
+                "Recursive world-writable permission change (`chmod -R 777 /`) is blocked."
+                    .to_string(),
+            );
+        }
         if self.mkfs_re.is_match(command) {
             return Some("Filesystem formatting command (`mkfs`) is blocked.".to_string());
         }
@@ -188,6 +294,41 @@ impl AdmissionPlugin {
         }
         None
     }
+}
+
+fn has_unquoted_version_redirect(command: &str) -> bool {
+    let bytes = command.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for i in 0..bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if !in_single && b == b'\\' {
+            escaped = true;
+            continue;
+        }
+        if !in_double && b == b'\'' {
+            in_single = !in_single;
+            continue;
+        }
+        if !in_single && b == b'"' {
+            in_double = !in_double;
+            continue;
+        }
+        if !in_single
+            && !in_double
+            && b == b'>'
+            && bytes.get(i + 1) == Some(&b'=')
+            && bytes.get(i + 2).is_some_and(|c| c.is_ascii_digit())
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn is_destructive_rm_args(args: &str) -> bool {
@@ -359,5 +500,52 @@ mod tests {
             plugin.before_tool(&ctx, &other).await.unwrap(),
             PreToolDecision::Allow
         );
+    }
+
+    #[tokio::test]
+    async fn enforces_command_position_detached_process_and_closed_book_and_rl_hygiene() {
+        let plugin = AdmissionPlugin::new(AdmissionConfig {
+            closed_book_mode: true,
+            strict_rl_hygiene: true,
+            ..Default::default()
+        });
+        let ctx = dummy_ctx();
+
+        // Command-position detach blocked, but grep / remote ssh exempt!
+        for denied in [
+            "nohup python3 server.py &",
+            "FOO=1 setsid ./worker",
+            "echo ok; disown",
+            "pkill -f python",
+            "chmod -R 777 /",
+            "git reflog",
+            "git log --all -n 5",
+            "cat /tmp/setup_patch.diff",
+            "ls /app/.oracle",
+            "xargs -P 0 echo",
+            "xargs -P 64 echo",
+            "pip install numpy>=1.26",
+        ] {
+            let dec = plugin.before_tool(&ctx, &bash_call(denied)).await.unwrap();
+            assert!(
+                matches!(dec, PreToolDecision::Deny { .. }),
+                "expected deny for `{denied}`, got {dec:?}"
+            );
+        }
+
+        for allowed in [
+            r#"grep "nohup" README.md"#,
+            r#"ssh prod "nohup ./svc >/dev/null 2>&1 &""#,
+            "git log -n 5",
+            "xargs -P 4 echo",
+            r#"pip install "numpy>=1.26""#,
+        ] {
+            let dec = plugin.before_tool(&ctx, &bash_call(allowed)).await.unwrap();
+            assert_eq!(
+                dec,
+                PreToolDecision::Allow,
+                "expected allow for `{allowed}`"
+            );
+        }
     }
 }

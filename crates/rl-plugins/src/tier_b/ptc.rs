@@ -189,6 +189,10 @@ impl PtcWorker {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        #[cfg(unix)]
+        {
+            cmd.process_group(0);
+        }
         for (k, v) in env {
             cmd.env(k, v);
         }
@@ -262,6 +266,16 @@ impl PtcWorker {
     }
 
     async fn terminate(&mut self) {
+        #[cfg(unix)]
+        if let Some(pid) = self.child.id() {
+            let pgid = format!("-{pid}");
+            let _ = std::process::Command::new("kill")
+                .args(["-KILL", "--", &pgid])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
         let _ = self.child.kill().await;
         let _ = self.child.wait().await;
     }

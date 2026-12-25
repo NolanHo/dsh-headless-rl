@@ -9,8 +9,8 @@ use std::sync::Mutex;
 
 use anyhow::Result;
 use async_trait::async_trait;
-use rl_core::{PostToolHook, PreStepDecision, PreStepHook, ToolContext};
-use rl_protocol::{ChatMessage, RolloutStopReason, TokenUsage, ToolCall, ToolResult};
+use rl_core::{PostToolHook, PreStepDecision, PreStepHook, StepUsageContext, ToolContext};
+use rl_protocol::{ChatMessage, RolloutStopReason, ToolCall, ToolResult};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -184,7 +184,7 @@ impl PreStepHook for ThrashGuardPlugin {
         &self,
         ctx: &ToolContext,
         _messages: &mut Vec<ChatMessage>,
-        _usage: &TokenUsage,
+        _usage: &StepUsageContext,
     ) -> Result<PreStepDecision> {
         let (identical_count, last_tool, error_count) = {
             let map = self.records.lock().unwrap();
@@ -301,7 +301,7 @@ mod tests {
         });
         let ctx = test_ctx("sess-loop");
         let mut msgs = Vec::new();
-        let usage = TokenUsage::default();
+        let usage = StepUsageContext::default();
 
         // Key order differs in JSON but canonical hash matches.
         record_call(&plugin, &ctx, "bash", json!({"a": 1, "b": 2}), true).await;
@@ -341,7 +341,7 @@ mod tests {
         });
         let ctx = test_ctx("sess-reset");
         let mut msgs = Vec::new();
-        let usage = TokenUsage::default();
+        let usage = StepUsageContext::default();
 
         record_call(&plugin, &ctx, "bash", json!({"command": "pytest"}), true).await;
         record_call(&plugin, &ctx, "bash", json!({"command": "pytest"}), true).await;

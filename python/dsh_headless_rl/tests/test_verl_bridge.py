@@ -1,4 +1,4 @@
-"""End-to-end tests for Python Verl/Mint bridge against `dsh-rl serve-rpc` + mock vLLM SSE server."""
+"""End-to-end tests for Python Verl/Mint bridge, 23-plugin ablation, and fault injection."""
 
 from __future__ import annotations
 
@@ -6,8 +6,11 @@ import asyncio
 import http.server
 import json
 import os
+import signal
+import subprocess
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -23,8 +26,12 @@ from dsh_headless_rl import (
 class _MockVllmServer(http.server.ThreadingHTTPServer):
     def __init__(self, server_address: tuple[str, int], handler_cls: type[http.server.BaseHTTPRequestHandler]) -> None:
         super().__init__(server_address, handler_cls)
-        self.tool_names_lock = threading.Lock()
+        self.state_lock = threading.Lock()
         self.last_tool_names: list[str] = []
+        self.last_body: dict[str, object] = {}
+        self.fail_503_remaining: int = 0
+        self.hang_next_request: bool = False
+        self.hang_started = threading.Event()
 
 
 class _MockVllmHandler(http.server.BaseHTTPRequestHandler):
@@ -42,8 +49,29 @@ class _MockVllmHandler(http.server.BaseHTTPRequestHandler):
             if isinstance(t, dict)
         ]
         if isinstance(self.server, _MockVllmServer):
-            with self.server.tool_names_lock:
+            with self.server.state_lock:
                 self.server.last_tool_names = tool_names
+                self.server.last_body = body
+                if self.server.fail_503_remaining > 0:
+                    self.server.fail_503_remaining -= 1
+                    self.send_response(503)
+                    self.send_header("Retry-After", "0.05")
+                    self.end_headers()
+                    self.wfile.write(b"cluster rolling restart")
+                    return
+                should_hang = self.server.hang_next_request
+                if should_hang:
+                    self.server.hang_next_request = False
+            if should_hang:
+                self.server.hang_started.set()
+                time.sleep(5.0)
+                try:
+                    self.send_response(200)
+                    self.end_headers()
+                except OSError:
+                    pass
+                return
+
         has_tool_result = any(m.get("role") == "tool" for m in messages)
         stream = bool(body.get("stream", True))
 
@@ -80,7 +108,14 @@ class _MockVllmHandler(http.server.BaseHTTPRequestHandler):
                                     "token_ids": resp_tids,
                                     "logprobs": {
                                         "content": [
-                                            {"token_id": tid, "logprob": lp}
+                                            {
+                                                "token": f"t{tid}",
+                                                "token_id": tid,
+                                                "logprob": lp,
+                                                "top_logprobs": [
+                                                    {"token": f"t{tid}", "token_id": tid, "logprob": lp}
+                                                ],
+                                            }
                                             for tid, lp in zip(resp_tids, resp_lps)
                                         ]
                                     },
@@ -181,12 +216,16 @@ class TestVerlBridge(unittest.TestCase):
             ) as client:
                 health = client.health()
                 self.assertTrue(health.get("ok"))
+                self.assertEqual(health.get("plugins_count"), 23)
 
                 res = client.run(
                     RolloutRequest(
                         prompt="Write hello.txt",
                         cwd=tmp,
                         session_log_path=str(log_path),
+                        top_logprobs=20,
+                        reasoning_effort="max",
+                        extra_body={"chat_template_kwargs": {"thinking": True}},
                     )
                 )
                 self.assertEqual(res.stop_reason, "completed")
@@ -195,6 +234,8 @@ class TestVerlBridge(unittest.TestCase):
                 self.assertEqual(res.final_answer, "Created hello.txt successfully.")
                 self.assertTrue((Path(tmp) / "hello.txt").exists())
                 self.assertTrue(log_path.exists())
+                self.assertIn("ablation", res.metadata)
+                self.assertIn("efficiency_ledger", res.metadata)
 
                 sample = to_verl_sample(res)
                 self.assertEqual(
@@ -209,9 +250,23 @@ class TestVerlBridge(unittest.TestCase):
                     sample["rollout_log_probs"],
                     [0.0, 0.0, 0.0, 0.0, -0.11, -0.22, -0.33, 0.0, 0.0, -0.05, -0.02],
                 )
-                with self.server.tool_names_lock:
+                with self.server.state_lock:
                     default_tools = set(self.server.last_tool_names)
-                for expected in ("read", "write", "edit", "apply_patch", "todo_write", "run_code", "goal"):
+                    last_body = dict(self.server.last_body)
+                self.assertEqual(last_body.get("top_logprobs"), 20)
+                self.assertEqual(last_body.get("reasoning_effort"), "max")
+                self.assertEqual(last_body.get("chat_template_kwargs"), {"thinking": True})
+                for expected in (
+                    "read",
+                    "write",
+                    "edit",
+                    "apply_patch",
+                    "todo_write",
+                    "run_code",
+                    "goal",
+                    "edit_and_run",
+                    "obs_recall",
+                ):
                     self.assertIn(expected, default_tools)
 
                 # Toggle hybrid_ptc=False: removes `run_code` while keeping Tier B (`goal`) active
@@ -223,7 +278,7 @@ class TestVerlBridge(unittest.TestCase):
                     )
                 )
                 self.assertEqual(res_no_ptc.stop_reason, "completed")
-                with self.server.tool_names_lock:
+                with self.server.state_lock:
                     no_ptc_tools = set(self.server.last_tool_names)
                 self.assertNotIn("run_code", no_ptc_tools)
                 self.assertIn("goal", no_ptc_tools)
@@ -238,7 +293,7 @@ class TestVerlBridge(unittest.TestCase):
                 model="mock-vllm",
             ) as client:
                 catalog = client.list_plugins()
-                self.assertEqual(len(catalog), 17)
+                self.assertEqual(len(catalog), 23)
                 ids = {entry["id"] for entry in catalog}
                 for expected_id in (
                     "bash",
@@ -258,10 +313,16 @@ class TestVerlBridge(unittest.TestCase):
                     "skills",
                     "mcp",
                     "goal",
+                    "action_fusion",
+                    "observation_pack",
+                    "evidence_reducer",
+                    "economic_compact",
+                    "kagari_constitution",
+                    "verify_edits",
                 ):
                     self.assertIn(expected_id, ids)
 
-                # Leave-one-out ablation: remove 5 tool-bearing plugins while keeping core fs/bash/search/ptc
+                # Leave-one-out ablation across built-in, Tier A, Tier B, and SoL-Pi modules
                 res_loo = client.run(
                     RolloutRequest(
                         prompt="Write hello.txt with leave-one-out ablation",
@@ -272,11 +333,14 @@ class TestVerlBridge(unittest.TestCase):
                             "goal",
                             "todo",
                             "apply_patch",
+                            "action_fusion",
+                            "observation_pack",
+                            "kagari_constitution",
                         ],
                     )
                 )
                 self.assertEqual(res_loo.stop_reason, "completed")
-                with self.server.tool_names_lock:
+                with self.server.state_lock:
                     loo_tools = set(self.server.last_tool_names)
                 for removed in (
                     "code_structure",
@@ -286,6 +350,8 @@ class TestVerlBridge(unittest.TestCase):
                     "goal",
                     "todo_write",
                     "apply_patch",
+                    "edit_and_run",
+                    "obs_recall",
                 ):
                     self.assertNotIn(removed, loo_tools)
                 for kept in ("read", "write", "edit", "bash", "run_code", "glob", "grep"):
@@ -294,30 +360,50 @@ class TestVerlBridge(unittest.TestCase):
                 ablation_loo = res_loo.metadata["ablation"]
                 self.assertEqual(
                     set(ablation_loo["disabled_plugins"]),
-                    {"code_structure", "subagent", "goal", "todo", "apply_patch"},
+                    {
+                        "code_structure",
+                        "subagent",
+                        "goal",
+                        "todo",
+                        "apply_patch",
+                        "action_fusion",
+                        "observation_pack",
+                        "kagari_constitution",
+                    },
                 )
 
-                # Additive ablation: disable all Tier A + B, then enable ONLY `ptc` and `admission`
+                # Additive ablation: disable Tier A, Tier B, and SoL-Pi, then enable ONLY `ptc` + `admission` + `action_fusion`
                 res_add = client.run(
                     RolloutRequest(
                         prompt="Write hello.txt with additive ablation",
                         cwd=tmp,
                         enable_tier_a=False,
                         enable_tier_b=False,
-                        enable_plugins=["ptc", "admission"],
+                        enable_sol_pi=False,
+                        enable_plugins=["ptc", "admission", "action_fusion"],
                     )
                 )
                 self.assertEqual(res_add.stop_reason, "completed")
-                with self.server.tool_names_lock:
+                with self.server.state_lock:
                     add_tools = set(self.server.last_tool_names)
                 self.assertIn("run_code", add_tools)
+                self.assertIn("edit_and_run", add_tools)
                 self.assertIn("write", add_tools)
-                for excluded in ("code_structure", "subagent", "wait_agent", "list_agents", "goal", "skill"):
+                for excluded in (
+                    "code_structure",
+                    "subagent",
+                    "wait_agent",
+                    "list_agents",
+                    "goal",
+                    "skill",
+                    "obs_recall",
+                ):
                     self.assertNotIn(excluded, add_tools)
                 ablation_add = res_add.metadata["ablation"]
                 self.assertIn("ptc", ablation_add["active_plugins"])
                 self.assertIn("admission", ablation_add["active_plugins"])
-                self.assertIn("subagent", ablation_add["disabled_plugins"])
+                self.assertIn("action_fusion", ablation_add["active_plugins"])
+                self.assertIn("observation_pack", ablation_add["disabled_plugins"])
                 self.assertIn("goal", ablation_add["disabled_plugins"])
 
                 # Unknown plugin ID fails loud
@@ -330,6 +416,112 @@ class TestVerlBridge(unittest.TestCase):
                         )
                     )
                 self.assertIn("unknown plugin", str(ctx.exception))
+
+    def test_fault_injection_503_recovery_sigterm_flush_and_docker_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. Upstream HTTP 503 x 2 -> automatic backoff recovery
+            with self.server.state_lock:
+                self.server.fail_503_remaining = 2
+            verl_503 = Path(tmp) / "recovered.verl.json"
+            proc_503 = subprocess.run(
+                [
+                    self._binary(),
+                    "run",
+                    "--base-url",
+                    self.base_url,
+                    "--model",
+                    "mock-vllm",
+                    "--cwd",
+                    tmp,
+                    "--prompt",
+                    "Recover from 503",
+                    "--upstream-wait-budget-sec",
+                    "15",
+                    "--verl-out",
+                    str(verl_503),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=20,
+                check=False,
+            )
+            self.assertEqual(proc_503.returncode, 0, proc_503.stderr)
+            rec_503 = json.loads(verl_503.read_text(encoding="utf-8"))
+            self.assertEqual(rec_503["stop_reason"], "completed")
+
+            # 2. SIGTERM during active rollout -> graceful flush of session v4 log & verl_out
+            self.server.hang_started.clear()
+            with self.server.state_lock:
+                self.server.hang_next_request = True
+            sig_log = Path(tmp) / "sigterm.v4.jsonl.zstd"
+            sig_verl = Path(tmp) / "sigterm.verl.json"
+            proc_sig = subprocess.Popen(
+                [
+                    self._binary(),
+                    "run",
+                    "--base-url",
+                    self.base_url,
+                    "--model",
+                    "mock-vllm",
+                    "--cwd",
+                    tmp,
+                    "--prompt",
+                    "Hang then SIGTERM",
+                    "--session-log",
+                    str(sig_log),
+                    "--verl-out",
+                    str(sig_verl),
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                self.assertTrue(
+                    self.server.hang_started.wait(timeout=5.0),
+                    "mock upstream did not receive hanging request",
+                )
+                proc_sig.send_signal(signal.SIGTERM)
+                stdout, stderr = proc_sig.communicate(timeout=10)
+            finally:
+                if proc_sig.poll() is None:
+                    proc_sig.kill()
+                    proc_sig.wait(timeout=5)
+            self.assertEqual(proc_sig.returncode, 0, f"stderr={stderr}\nstdout={stdout}")
+            self.assertTrue(sig_verl.exists(), "verl_out missing after SIGTERM")
+            self.assertTrue(sig_log.exists(), "session_log missing after SIGTERM")
+            sig_rec = json.loads(sig_verl.read_text(encoding="utf-8"))
+            self.assertEqual(sig_rec["stop_reason"], "cancelled")
+            self.assertIn("efficiency_ledger", sig_rec["metadata"])
+
+            # Verify flushed v4 zstd session log is valid and readable by `dsh-rl inspect`
+            insp = subprocess.run(
+                [self._binary(), "inspect", str(sig_log)],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            insp_data = json.loads(insp.stdout)
+            self.assertGreaterEqual(insp_data["event_types"].get("turn/end", 0), 1)
+
+            # 3. Docker backend safety guardrail refuses host-FS tools by default
+            proc_docker = subprocess.run(
+                [
+                    self._binary(),
+                    "run",
+                    "--backend",
+                    "docker:nonexistent-container",
+                    "--base-url",
+                    self.base_url,
+                    "--prompt",
+                    "test",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(proc_docker.returncode, 0)
+            self.assertIn("host filesystem breakout", proc_docker.stderr)
 
     def test_async_grpo_batch_and_fork(self) -> None:
         async def _run() -> None:
