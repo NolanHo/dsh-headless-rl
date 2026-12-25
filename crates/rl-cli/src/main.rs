@@ -22,12 +22,17 @@ use rl_core::{
 };
 use rl_llm::{LlmClient, OpenAiCompatClient};
 use rl_plugins::tier_b::McpServerConfig;
-use rl_plugins::{TierAConfig, TierBConfig, TierBHandles, register_tier_a, register_tier_b};
+use rl_plugins::{
+    PLUGIN_CATALOG, PluginSwitchSet, TierAConfig, TierBConfig, TierBHandles,
+    parse_plugins_config_json, register_tier_a, register_tier_b,
+};
 use rl_protocol::{
     RolloutStopReason, StepTokenTrace, TokenUsage, VerlTrajectoryRecord, read_session_log,
 };
 use rl_sandbox::{DockerBackend, ExecAgentBackend, ExecutionBackend, LocalBackend};
-use rl_tools::{BuiltinToolsHandles, register_builtin_tools};
+use rl_tools::{
+    BuiltinToolsConfig, BuiltinToolsHandles, register_builtin_tools_with_config,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader as TokioBufReader};
@@ -83,6 +88,18 @@ struct SharedEndpointArgs {
     /// Disable Hybrid PTC (`run_code`) while keeping other Tier B plugins (skills, MCP, goal) enabled.
     #[arg(long, default_value_t = false)]
     no_hybrid_ptc: bool,
+
+    /// Individually disable one or more plugins/tool groups (repeatable or comma-separated; run `dsh-rl plugins` to list IDs).
+    #[arg(long = "disable-plugin", value_delimiter = ',')]
+    disable_plugins: Vec<String>,
+
+    /// Individually enable one or more plugins/tool groups (overrides `--disable-tier-a`/`--disable-tier-b` for additive ablations).
+    #[arg(long = "enable-plugin", value_delimiter = ',')]
+    enable_plugins: Vec<String>,
+
+    /// Optional JSON file specifying per-plugin booleans (`{"subagent": false, "ptc": true}` or `{"plugins": {...}}`).
+    #[arg(long)]
+    plugins_config: Option<PathBuf>,
 
     /// Disable streaming SSE (use non-streaming completions).
     #[arg(long, default_value_t = false)]
@@ -278,6 +295,13 @@ enum Commands {
         #[arg(long)]
         output: Option<PathBuf>,
     },
+
+    /// List all individually toggleable built-in tool groups, Tier A, and Tier B plugins (for RL ablations).
+    Plugins {
+        /// Emit machine-readable JSON catalog.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
 }
 
 struct RuntimeBundle {
@@ -363,13 +387,58 @@ impl LlmPool {
     }
 }
 
+fn load_plugins_config(path: Option<&Path>) -> Result<BTreeMap<String, bool>> {
+    let Some(p) = path else {
+        return Ok(BTreeMap::new());
+    };
+    let text = std::fs::read_to_string(p)
+        .with_context(|| format!("failed to read plugins config {:?}", p))?;
+    parse_plugins_config_json(&text)
+        .with_context(|| format!("invalid plugins config JSON in {:?}", p))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_plugin_switches(
+    defaults: &SharedEndpointArgs,
+    enable_tier_a: Option<bool>,
+    enable_tier_b: Option<bool>,
+    hybrid_ptc: Option<bool>,
+    rpc_plugins: &BTreeMap<String, bool>,
+    rpc_disable: &[String],
+    rpc_enable: &[String],
+) -> Result<PluginSwitchSet> {
+    let mut switches = PluginSwitchSet::default();
+    switches.apply_tier_flags(
+        enable_tier_a.unwrap_or(!defaults.disable_tier_a),
+        enable_tier_b.unwrap_or(!defaults.disable_tier_b),
+        Some(hybrid_ptc.unwrap_or(!defaults.no_hybrid_ptc)),
+    );
+    let file_map = load_plugins_config(defaults.plugins_config.as_deref())?;
+    switches.apply_overrides(&file_map, &defaults.disable_plugins, &defaults.enable_plugins)?;
+    switches.apply_overrides(rpc_plugins, rpc_disable, rpc_enable)?;
+    Ok(switches)
+}
+
+fn attach_ablation_metadata(metadata: Value, switches: &PluginSwitchSet) -> Value {
+    let ablation = json!({
+        "active_plugins": switches.active_plugins(),
+        "disabled_plugins": switches.disabled_plugins(),
+    });
+    match metadata {
+        Value::Null => json!({ "ablation": ablation }),
+        Value::Object(mut map) => {
+            map.insert("ablation".to_string(), ablation);
+            Value::Object(map)
+        }
+        other => json!({ "user_metadata": other, "ablation": ablation }),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn build_episode_runtime(
     llm: Arc<dyn LlmClient>,
     backend: Arc<dyn ExecutionBackend>,
-    enable_tier_a: bool,
-    enable_tier_b: bool,
-    enable_hybrid_ptc: bool,
+    switches: &PluginSwitchSet,
     skill_roots: Vec<PathBuf>,
     mcp_servers: Vec<McpServerConfig>,
     goal: Option<String>,
@@ -379,32 +448,37 @@ async fn build_episode_runtime(
 ) -> Result<RuntimeBundle> {
     let mut registry = PluginRegistry::new();
     let registry_handle = RegistryHandle::new();
-    let builtin = register_builtin_tools(&mut registry);
 
-    if enable_tier_a {
-        let todos = builtin.todos.clone();
-        let todo_provider = Arc::new(move || todos.snapshot_lines());
-        register_tier_a(
-            &mut registry,
-            registry_handle.clone(),
-            TierAConfig::default(),
-            Some(todo_provider),
-        );
-    }
-
-    let tier_b = if enable_tier_b {
-        let mut tb_cfg = TierBConfig {
-            enable_ptc: enable_hybrid_ptc,
-            mcp_servers,
-            ..Default::default()
-        };
-        tb_cfg.skills.roots = skill_roots;
-        tb_cfg.goal.initial_goal = goal;
-        tb_cfg.goal.max_rounds = goal_max_rounds;
-        Some(register_tier_b(&mut registry, registry_handle.clone(), tb_cfg).await?)
-    } else {
-        None
+    let builtin_cfg = BuiltinToolsConfig {
+        enable_bash: switches.bash,
+        enable_jobs: switches.jobs,
+        enable_fs: switches.fs,
+        enable_apply_patch: switches.apply_patch,
+        enable_search: switches.search,
+        enable_todo: switches.todo,
     };
+    let builtin = register_builtin_tools_with_config(&mut registry, &builtin_cfg);
+
+    let mut ta_cfg = TierAConfig::default();
+    switches.apply_to_tier_a(&mut ta_cfg);
+    let todos = builtin.todos.clone();
+    let todo_provider = Arc::new(move || todos.snapshot_lines());
+    register_tier_a(
+        &mut registry,
+        registry_handle.clone(),
+        ta_cfg,
+        Some(todo_provider),
+    );
+
+    let mut tb_cfg = TierBConfig {
+        mcp_servers,
+        ..Default::default()
+    };
+    tb_cfg.skills.roots = skill_roots;
+    tb_cfg.goal.initial_goal = goal;
+    tb_cfg.goal.max_rounds = goal_max_rounds;
+    switches.apply_to_tier_b(&mut tb_cfg);
+    let tier_b = Some(register_tier_b(&mut registry, registry_handle.clone(), tb_cfg).await?);
 
     let registry = Arc::new(registry);
     registry_handle.bind(&registry);
@@ -438,6 +512,12 @@ struct BatchInputLine {
     goal: Option<String>,
     #[serde(default)]
     seed: Option<u64>,
+    #[serde(default)]
+    plugins: BTreeMap<String, bool>,
+    #[serde(default)]
+    disable_plugins: Vec<String>,
+    #[serde(default)]
+    enable_plugins: Vec<String>,
     #[serde(default)]
     metadata: Value,
 }
@@ -506,6 +586,12 @@ struct RpcRolloutParams {
     #[serde(default)]
     hybrid_ptc: Option<bool>,
     #[serde(default)]
+    plugins: BTreeMap<String, bool>,
+    #[serde(default)]
+    disable_plugins: Vec<String>,
+    #[serde(default)]
+    enable_plugins: Vec<String>,
+    #[serde(default)]
     goal: Option<String>,
     #[serde(default)]
     goal_max_rounds: Option<u32>,
@@ -542,7 +628,9 @@ async fn handle_rpc_request(
                 "version": env!("CARGO_PKG_VERSION"),
                 "backend": backend.name(),
                 "max_concurrent": max_concurrent,
+                "plugins_count": PLUGIN_CATALOG.len(),
             })),
+            "plugins.list" => Ok(serde_json::to_value(PLUGIN_CATALOG)?),
             "rollout.run" | "rollout.fork" => {
                 let is_fork = req.method == "rollout.fork";
                 let params: RpcRolloutParams = serde_json::from_value(req.params)
@@ -571,12 +659,19 @@ async fn handle_rpc_request(
                     params.skill_roots
                 };
 
+                let switches = resolve_plugin_switches(
+                    defaults,
+                    params.enable_tier_a,
+                    params.enable_tier_b,
+                    params.hybrid_ptc,
+                    &params.plugins,
+                    &params.disable_plugins,
+                    &params.enable_plugins,
+                )?;
                 let bundle = build_episode_runtime(
                     llm,
                     backend,
-                    params.enable_tier_a.unwrap_or(!defaults.disable_tier_a),
-                    params.enable_tier_b.unwrap_or(!defaults.disable_tier_b),
-                    params.hybrid_ptc.unwrap_or(!defaults.no_hybrid_ptc),
+                    &switches,
                     skill_roots,
                     default_mcp,
                     params.goal,
@@ -615,7 +710,7 @@ async fn handle_rpc_request(
                     max_delegation_depth: 2,
                     env: params.env,
                     extra_body: params.extra_body,
-                    metadata: params.metadata,
+                    metadata: attach_ablation_metadata(params.metadata, &switches),
                 };
 
                 let traj_res = if is_fork {
@@ -860,12 +955,19 @@ async fn main() -> Result<()> {
                 None => (default_ephemeral_scratch(&session_id), true),
             };
 
+            let switches = resolve_plugin_switches(
+                &endpoint,
+                None,
+                None,
+                None,
+                &BTreeMap::new(),
+                &[],
+                &[],
+            )?;
             let bundle = build_episode_runtime(
                 llm,
                 backend,
-                !endpoint.disable_tier_a,
-                !endpoint.disable_tier_b,
-                !endpoint.no_hybrid_ptc,
+                &switches,
                 endpoint.skill_roots,
                 mcp_servers,
                 goal,
@@ -900,7 +1002,7 @@ async fn main() -> Result<()> {
                 max_delegation_depth: 2,
                 env: HashMap::new(),
                 extra_body: serde_json::Map::new(),
-                metadata: Value::Null,
+                metadata: attach_ablation_metadata(Value::Null, &switches),
             };
 
             let traj_res = bundle.runner.run(cfg, &prompt_text).await;
@@ -986,12 +1088,19 @@ async fn main() -> Result<()> {
                         .as_ref()
                         .map(|d| d.join(format!("{session_id}.v4.jsonl.zstd")));
 
+                    let switches = resolve_plugin_switches(
+                        &ep,
+                        None,
+                        None,
+                        None,
+                        &item.plugins,
+                        &item.disable_plugins,
+                        &item.enable_plugins,
+                    )?;
                     let bundle = build_episode_runtime(
                         llm,
                         backend,
-                        !ep.disable_tier_a,
-                        !ep.disable_tier_b,
-                        !ep.no_hybrid_ptc,
+                        &switches,
                         ep.skill_roots.clone(),
                         mcp,
                         item.goal,
@@ -1026,7 +1135,7 @@ async fn main() -> Result<()> {
                         max_delegation_depth: 2,
                         env: HashMap::new(),
                         extra_body: serde_json::Map::new(),
-                        metadata: item.metadata,
+                        metadata: attach_ablation_metadata(item.metadata, &switches),
                     };
 
                     let res = bundle.runner.run(cfg, &item.prompt).await;
@@ -1100,12 +1209,19 @@ async fn main() -> Result<()> {
                         .as_ref()
                         .map(|d| d.join(format!("{session_id}.v4.jsonl.zstd")));
 
+                    let switches = resolve_plugin_switches(
+                        &ep,
+                        None,
+                        None,
+                        None,
+                        &BTreeMap::new(),
+                        &[],
+                        &[],
+                    )?;
                     let bundle = build_episode_runtime(
                         llm,
                         backend,
-                        !ep.disable_tier_a,
-                        !ep.disable_tier_b,
-                        !ep.no_hybrid_ptc,
+                        &switches,
                         ep.skill_roots.clone(),
                         mcp,
                         None,
@@ -1138,7 +1254,10 @@ async fn main() -> Result<()> {
                         max_delegation_depth: 2,
                         env: HashMap::new(),
                         extra_body: serde_json::Map::new(),
-                        metadata: json!({ "branch_index": branch_idx, "fork_seq": at_seq }),
+                        metadata: attach_ablation_metadata(
+                            json!({ "branch_index": branch_idx, "fork_seq": at_seq }),
+                            &switches,
+                        ),
                     };
 
                     let res = bundle
@@ -1239,12 +1358,39 @@ async fn main() -> Result<()> {
             let serialized = serde_json::to_string_pretty(&traj)?;
             if let Some(out) = output {
                 if let Some(parent) = out.parent()
-                    && !parent.as_os_str().is_empty() {
-                        std::fs::create_dir_all(parent)?;
-                    }
+                    && !parent.as_os_str().is_empty()
+                {
+                    std::fs::create_dir_all(parent)?;
+                }
                 std::fs::write(&out, format!("{serialized}\n"))?;
             } else {
                 println!("{serialized}");
+            }
+        }
+
+        Commands::Plugins { json: as_json } => {
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(PLUGIN_CATALOG)?);
+            } else {
+                println!(
+                    "{:<16} {:<8} {:<7} {:<30} DESCRIPTION",
+                    "PLUGIN ID", "TIER", "DEFAULT", "TOOLS / HOOKS"
+                );
+                for desc in PLUGIN_CATALOG {
+                    let mut surface: Vec<String> =
+                        desc.tools.iter().map(|t| (*t).to_string()).collect();
+                    for h in desc.hooks {
+                        surface.push(format!("hook:{h}"));
+                    }
+                    println!(
+                        "{:<16} {:<8} {:<7} {:<30} {}",
+                        desc.id,
+                        desc.tier,
+                        if desc.default_enabled { "on" } else { "off" },
+                        surface.join(","),
+                        desc.description
+                    );
+                }
             }
         }
     }

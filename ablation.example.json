@@ -1,0 +1,23 @@
+{
+  "name": "full-17-plugin-baseline",
+  "description": "Template listing all 17 independently toggleable plugins in dsh-headless-rl. Set any entry to false for leave-one-out RL ablation, and pass via `dsh-rl run --plugins-config ablation.example.json` (or `dsh-rl batch` / `dsh-rl serve-rpc`).",
+  "plugins": {
+    "bash": true,
+    "jobs": true,
+    "fs": true,
+    "apply_patch": true,
+    "search": true,
+    "todo": true,
+    "admission": true,
+    "thrash_guard": true,
+    "spill_policy": true,
+    "micro_compact": true,
+    "compaction": true,
+    "code_structure": true,
+    "subagent": true,
+    "ptc": true,
+    "skills": true,
+    "mcp": true,
+    "goal": true
+  }
+}

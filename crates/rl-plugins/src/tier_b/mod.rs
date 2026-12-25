@@ -29,15 +29,22 @@ fn default_true() -> bool {
 
 /// Unified configuration for registering Tier B plugins.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TierBConfig {
     /// Register the `run_code` Programmatic Tool Calling persistent Python REPL.
     #[serde(default = "default_true")]
     pub enable_ptc: bool,
     #[serde(default)]
     pub ptc: PtcConfig,
+    /// Enable filesystem `SKILL.md` scanning and `skill` tool when `skills.roots` is non-empty.
+    #[serde(default = "default_true")]
+    pub enable_skills: bool,
     /// Filesystem roots scanned for `SKILL.md` definitions.
     #[serde(default)]
     pub skills: SkillsConfig,
+    /// Enable external MCP server connections when `mcp_servers` is non-empty.
+    #[serde(default = "default_true")]
+    pub enable_mcp: bool,
     /// External MCP servers to connect and expose as proxy tools.
     #[serde(default)]
     pub mcp_servers: Vec<McpServerConfig>,
@@ -53,7 +60,9 @@ impl Default for TierBConfig {
         Self {
             enable_ptc: true,
             ptc: PtcConfig::default(),
+            enable_skills: true,
             skills: SkillsConfig::default(),
+            enable_mcp: true,
             mcp_servers: Vec::new(),
             enable_goal: true,
             goal: GoalConfig::default(),
@@ -96,7 +105,7 @@ pub async fn register_tier_b(
         None
     };
 
-    let skills = if !cfg.skills.roots.is_empty() {
+    let skills = if cfg.enable_skills && !cfg.skills.roots.is_empty() {
         let catalog = Arc::new(SkillsCatalog::discover(&cfg.skills));
         if !catalog.is_empty() {
             registry.register_prompt_section(Arc::new(SkillsPromptSection::new(catalog.clone())));
@@ -107,13 +116,13 @@ pub async fn register_tier_b(
         None
     };
 
-    let mcp_clients = if !cfg.mcp_servers.is_empty() {
+    let mcp_clients = if cfg.enable_mcp && !cfg.mcp_servers.is_empty() {
         register_mcp_servers(registry, &cfg.mcp_servers).await?
     } else {
         Vec::new()
     };
 
-    let goal = if cfg.enable_goal || cfg.goal.initial_goal.is_some() {
+    let goal = if cfg.enable_goal {
         let plugin = Arc::new(GoalPlugin::new(cfg.goal));
         plugin.register(registry);
         Some(plugin)

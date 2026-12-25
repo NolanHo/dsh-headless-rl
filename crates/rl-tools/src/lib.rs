@@ -12,6 +12,7 @@ pub mod todo;
 use std::sync::Arc;
 
 use rl_core::PluginRegistry;
+use serde::{Deserialize, Serialize};
 
 pub use bash::{
     BashTool, JobKillTool, JobListTool, JobManager, JobOutputSnapshot, JobOutputTool, JobStatus,
@@ -21,6 +22,47 @@ pub use fs::{ApplyPatchTool, FsEditTool, FsReadTool, FsWriteTool, resolve_path};
 pub use search::{GlobTool, GrepTool};
 pub use todo::{TodoItem, TodoStore, TodoTool};
 
+fn default_true() -> bool {
+    true
+}
+
+/// Fine-grained enable/disable toggles for built-in workspace tool groups (for RL ablations).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BuiltinToolsConfig {
+    /// Register `bash`.
+    #[serde(default = "default_true")]
+    pub enable_bash: bool,
+    /// Register background job tools (`job_output`, `job_list`, `job_kill`).
+    #[serde(default = "default_true")]
+    pub enable_jobs: bool,
+    /// Register filesystem tools (`read`, `write`, `edit`).
+    #[serde(default = "default_true")]
+    pub enable_fs: bool,
+    /// Register `apply_patch` (independently toggleable for `edit` vs `apply_patch` ablations).
+    #[serde(default = "default_true")]
+    pub enable_apply_patch: bool,
+    /// Register gitignore-aware search tools (`glob`, `grep`).
+    #[serde(default = "default_true")]
+    pub enable_search: bool,
+    /// Register `todo_write`.
+    #[serde(default = "default_true")]
+    pub enable_todo: bool,
+}
+
+impl Default for BuiltinToolsConfig {
+    fn default() -> Self {
+        Self {
+            enable_bash: true,
+            enable_jobs: true,
+            enable_fs: true,
+            enable_apply_patch: true,
+            enable_search: true,
+            enable_todo: true,
+        }
+    }
+}
+
 /// Shared handles to stateful built-in tool subsystems so plugins (e.g. compaction)
 /// and runtime teardown can inspect todos and manage background jobs.
 pub struct BuiltinToolsHandles {
@@ -28,22 +70,42 @@ pub struct BuiltinToolsHandles {
     pub todos: TodoStore,
 }
 
-/// Register all built-in tools into `registry` and return their shared state handles.
+/// Register all built-in tools into `registry` using default configuration.
 pub fn register_builtin_tools(registry: &mut PluginRegistry) -> BuiltinToolsHandles {
+    register_builtin_tools_with_config(registry, &BuiltinToolsConfig::default())
+}
+
+/// Register built-in tool groups selectively according to `cfg` (for RL ablations).
+pub fn register_builtin_tools_with_config(
+    registry: &mut PluginRegistry,
+    cfg: &BuiltinToolsConfig,
+) -> BuiltinToolsHandles {
     let jobs = Arc::new(JobManager::new());
     let todos = TodoStore::new();
 
-    registry.register_tool(Arc::new(BashTool::new(jobs.clone())));
-    registry.register_tool(Arc::new(JobOutputTool::new(jobs.clone())));
-    registry.register_tool(Arc::new(JobListTool::new(jobs.clone())));
-    registry.register_tool(Arc::new(JobKillTool::new(jobs.clone())));
-    registry.register_tool(Arc::new(FsReadTool));
-    registry.register_tool(Arc::new(FsWriteTool));
-    registry.register_tool(Arc::new(FsEditTool));
-    registry.register_tool(Arc::new(ApplyPatchTool));
-    registry.register_tool(Arc::new(GlobTool));
-    registry.register_tool(Arc::new(GrepTool));
-    registry.register_tool(Arc::new(TodoTool::new(todos.clone())));
+    if cfg.enable_bash {
+        registry.register_tool(Arc::new(BashTool::new(jobs.clone())));
+    }
+    if cfg.enable_jobs {
+        registry.register_tool(Arc::new(JobOutputTool::new(jobs.clone())));
+        registry.register_tool(Arc::new(JobListTool::new(jobs.clone())));
+        registry.register_tool(Arc::new(JobKillTool::new(jobs.clone())));
+    }
+    if cfg.enable_fs {
+        registry.register_tool(Arc::new(FsReadTool));
+        registry.register_tool(Arc::new(FsWriteTool));
+        registry.register_tool(Arc::new(FsEditTool));
+    }
+    if cfg.enable_apply_patch {
+        registry.register_tool(Arc::new(ApplyPatchTool));
+    }
+    if cfg.enable_search {
+        registry.register_tool(Arc::new(GlobTool));
+        registry.register_tool(Arc::new(GrepTool));
+    }
+    if cfg.enable_todo {
+        registry.register_tool(Arc::new(TodoTool::new(todos.clone())));
+    }
 
     BuiltinToolsHandles { jobs, todos }
 }

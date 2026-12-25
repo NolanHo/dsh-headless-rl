@@ -43,6 +43,9 @@ class RolloutRequest:
     enable_tier_a: bool = True
     enable_tier_b: bool = True
     hybrid_ptc: bool = True
+    plugins: dict[str, bool] = field(default_factory=dict)
+    disable_plugins: list[str] = field(default_factory=list)
+    enable_plugins: list[str] = field(default_factory=list)
     goal: str | None = None
     goal_max_rounds: int = 8
     skill_roots: list[str] = field(default_factory=list)
@@ -81,6 +84,12 @@ class RolloutRequest:
             val = getattr(self, key)
             if val is not None:
                 payload[key] = val
+        if self.plugins:
+            payload["plugins"] = self.plugins
+        if self.disable_plugins:
+            payload["disable_plugins"] = self.disable_plugins
+        if self.enable_plugins:
+            payload["enable_plugins"] = self.enable_plugins
         if self.skill_roots:
             payload["skill_roots"] = self.skill_roots
         if self.extra_body:
@@ -250,6 +259,10 @@ class DshRlClient:
     def health(self) -> dict[str, Any]:
         return self.call("health")
 
+    def list_plugins(self) -> list[dict[str, Any]]:
+        """Return the catalog of all individually toggleable plugins for RL ablation."""
+        return self.call("plugins.list")
+
     def run(self, request: RolloutRequest, timeout: float | None = None) -> RolloutResult:
         res = self.call("rollout.run", request.to_params(), timeout=timeout)
         return RolloutResult.from_dict(res)
@@ -384,6 +397,10 @@ class AsyncDshRlClient:
 
     async def health(self) -> dict[str, Any]:
         return await self.call("health")
+
+    async def list_plugins(self) -> list[dict[str, Any]]:
+        """Return the catalog of all individually toggleable plugins for RL ablation."""
+        return await self.call("plugins.list")
 
     async def run(self, request: RolloutRequest) -> RolloutResult:
         return RolloutResult.from_dict(await self.call("rollout.run", request.to_params()))

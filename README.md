@@ -44,6 +44,30 @@ All model-facing tool names and primary parameter schemas match official DSH 0.4
 | **Tier B Plugins (`rl-plugins::tier_b`)** | `ptc` (`run_code` persistent Python REPL exposing `tools.<name>(...)`, `call_tool(name, args)`, and `inspect(*values)` with **deadline exemption** pausing timeout while host tools run; toggle off independently via `--no-hybrid-ptc` or `hybrid_ptc=False`), `skills` (`SKILL.md` frontmatter scanner + `<available_skills>` prompt catalog + `skill` loader), `mcp` (async JSON-RPC 2.0 Stdio & Streamable-HTTP client with `Mcp-Session-Id` + SSE support), `goal` (`goal` tool + `<active_goal>` prompt + `GoalTurnGuard` multi-round driver) |
 | **Execution Backends (`rl-sandbox`)** | `local` (POSIX bounded capture & hard timeout kill), `docker:<container>`, `exec-agent:<uds-path>` (`dsh-exec-agent` NDJSON-over-Unix-socket sidecar) |
 
+### 4. Per-Plugin Ablation & Self-Contained Packaging
+
+Every built-in tool group, Tier A plugin, and Tier B plugin (**17 modules total**) can be unloaded or enabled independently at the CLI, JSON config, batch JSONL, RPC, or Python `RolloutRequest` level — without restarting the daemon or modifying code. Unknown plugin IDs fail loud.
+
+- Inspect the full 17-plugin catalog: `./target/release/dsh-rl plugins` (or `--json` / `client.list_plugins()`).
+- Declarative config template: [ablation.example.json](./ablation.example.json).
+- Self-contained packaging & full 17-plugin ablation table: [MANIFEST.md](./MANIFEST.md).
+
+```bash
+# Leave-one-out ablation: disable subagent and code_structure only
+./target/release/dsh-rl run --disable-plugin subagent,code_structure --cwd . --prompt "..."
+
+# Additive ablation: disable all Tier A + B, then enable ONLY admission + ptc
+./target/release/dsh-rl run \
+  --disable-tier-a --disable-tier-b \
+  --enable-plugin admission,ptc \
+  --cwd . --prompt "..."
+
+# Declarative JSON config
+./target/release/dsh-rl run --plugins-config ./ablation.example.json --cwd . --prompt "..."
+```
+
+Every emitted trajectory records `metadata.ablation = { "active_plugins": [...], "disabled_plugins": [...] }` for reproducible experiment tracking.
+
 ---
 
 ## Workspace Architecture

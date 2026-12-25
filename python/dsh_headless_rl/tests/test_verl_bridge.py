@@ -229,6 +229,108 @@ class TestVerlBridge(unittest.TestCase):
                 self.assertIn("goal", no_ptc_tools)
                 self.assertIn("write", no_ptc_tools)
 
+    def test_per_plugin_ablation_catalog_leave_one_out_additive_and_unknown_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with DshRlClient(
+                self._binary(),
+                base_url=self.base_url,
+                api_key="test-key",
+                model="mock-vllm",
+            ) as client:
+                catalog = client.list_plugins()
+                self.assertEqual(len(catalog), 17)
+                ids = {entry["id"] for entry in catalog}
+                for expected_id in (
+                    "bash",
+                    "jobs",
+                    "fs",
+                    "apply_patch",
+                    "search",
+                    "todo",
+                    "admission",
+                    "thrash_guard",
+                    "spill_policy",
+                    "micro_compact",
+                    "compaction",
+                    "code_structure",
+                    "subagent",
+                    "ptc",
+                    "skills",
+                    "mcp",
+                    "goal",
+                ):
+                    self.assertIn(expected_id, ids)
+
+                # Leave-one-out ablation: remove 5 tool-bearing plugins while keeping core fs/bash/search/ptc
+                res_loo = client.run(
+                    RolloutRequest(
+                        prompt="Write hello.txt with leave-one-out ablation",
+                        cwd=tmp,
+                        disable_plugins=[
+                            "code_structure",
+                            "subagent",
+                            "goal",
+                            "todo",
+                            "apply_patch",
+                        ],
+                    )
+                )
+                self.assertEqual(res_loo.stop_reason, "completed")
+                with self.server.tool_names_lock:
+                    loo_tools = set(self.server.last_tool_names)
+                for removed in (
+                    "code_structure",
+                    "subagent",
+                    "wait_agent",
+                    "list_agents",
+                    "goal",
+                    "todo_write",
+                    "apply_patch",
+                ):
+                    self.assertNotIn(removed, loo_tools)
+                for kept in ("read", "write", "edit", "bash", "run_code", "glob", "grep"):
+                    self.assertIn(kept, loo_tools)
+                self.assertIsInstance(res_loo.metadata, dict)
+                ablation_loo = res_loo.metadata["ablation"]
+                self.assertEqual(
+                    set(ablation_loo["disabled_plugins"]),
+                    {"code_structure", "subagent", "goal", "todo", "apply_patch"},
+                )
+
+                # Additive ablation: disable all Tier A + B, then enable ONLY `ptc` and `admission`
+                res_add = client.run(
+                    RolloutRequest(
+                        prompt="Write hello.txt with additive ablation",
+                        cwd=tmp,
+                        enable_tier_a=False,
+                        enable_tier_b=False,
+                        enable_plugins=["ptc", "admission"],
+                    )
+                )
+                self.assertEqual(res_add.stop_reason, "completed")
+                with self.server.tool_names_lock:
+                    add_tools = set(self.server.last_tool_names)
+                self.assertIn("run_code", add_tools)
+                self.assertIn("write", add_tools)
+                for excluded in ("code_structure", "subagent", "wait_agent", "list_agents", "goal", "skill"):
+                    self.assertNotIn(excluded, add_tools)
+                ablation_add = res_add.metadata["ablation"]
+                self.assertIn("ptc", ablation_add["active_plugins"])
+                self.assertIn("admission", ablation_add["active_plugins"])
+                self.assertIn("subagent", ablation_add["disabled_plugins"])
+                self.assertIn("goal", ablation_add["disabled_plugins"])
+
+                # Unknown plugin ID fails loud
+                with self.assertRaises(RuntimeError) as ctx:
+                    client.run(
+                        RolloutRequest(
+                            prompt="Should fail on unknown plugin",
+                            cwd=tmp,
+                            disable_plugins=["typo_plugin"],
+                        )
+                    )
+                self.assertIn("unknown plugin", str(ctx.exception))
+
     def test_async_grpo_batch_and_fork(self) -> None:
         async def _run() -> None:
             with tempfile.TemporaryDirectory() as tmp:

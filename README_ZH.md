@@ -52,6 +52,30 @@ Node.js / Cordis 版本的 Agent Harness 单个进程即携带约 500–2,000 Mi
   - `goal`：无头版 `dsh-better-goal` 多轮目标驱动状态机（`goal` 工具 + `<active_goal>` 提示注入 + `GoalTurnGuard` 自动续推直至完成或达上限）。
 - **可插拔执行后端（`rl-sandbox`）**：`local`、`docker:<container>`、`exec-agent:<uds-path>`（兼容 `dsh-exec-agent` UDS 协议）。
 
+### 4. 单插件粒度消融开关与自包含打包
+
+全部 **17 个模块**（6 组内置工具 + 7 个 Tier A 插件 + 4 个 Tier B 插件）均支持通过 CLI、JSON 配置文件、batch JSONL、RPC 或 Python `RolloutRequest` 独立卸载或开启，无需重启守护进程，也无需依赖任何外部仓库；传入未知插件名会立即显式报错。
+
+- 查看全部 17 个插件清单：`./target/release/dsh-rl plugins`（或 `--json` / `client.list_plugins()`）。
+- 声明式消融配置模板：[ablation.example.json](./ablation.example.json)。
+- 自包含打包指南与完整 17 插件消融表：[MANIFEST.md](./MANIFEST.md)。
+
+```bash
+# Leave-one-out 消融：仅卸载 subagent 与 code_structure
+./target/release/dsh-rl run --disable-plugin subagent,code_structure --cwd . --prompt "..."
+
+# Additive 消融：先关闭全部 Tier A + B，再仅开启 admission 与 ptc
+./target/release/dsh-rl run \
+  --disable-tier-a --disable-tier-b \
+  --enable-plugin admission,ptc \
+  --cwd . --prompt "..."
+
+# 使用声明式 JSON 配置文件
+./target/release/dsh-rl run --plugins-config ./ablation.example.json --cwd . --prompt "..."
+```
+
+每条输出的轨迹都会自动写入 `metadata.ablation = { "active_plugins": [...], "disabled_plugins": [...] }`，便于实验归因与自动跑分汇总。
+
 ---
 
 ## 快速上手
