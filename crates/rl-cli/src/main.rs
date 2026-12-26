@@ -233,8 +233,8 @@ struct SharedEndpointArgs {
     #[arg(long, env = "DSH_RL_NO_FORK_INSPECTOR", default_value_t = false)]
     no_fork_inspector: bool,
 
-    /// Critic strictness mode for `ForkInspectorPlugin`: `blind` (clean-slate zero-parent-history adversarial verifier), `strict` (prefix-shared adversarial audit), or `fast` (0-tool fast-path).
-    #[arg(long, env = "DSH_RL_FORK_INSPECTOR_MODE", default_value = "strict")]
+    /// Critic strictness mode for `ForkInspectorPlugin`: `blind` (clean-slate zero-parent-history adversarial verifier, default), `strict` (prefix-shared adversarial audit), or `fast` (0-tool fast-path).
+    #[arg(long, env = "DSH_RL_FORK_INSPECTOR_MODE", default_value = "blind")]
     fork_inspector_mode: String,
 
     /// Optional separate model ID for heterogeneous `ForkInspectorPlugin` critic calls.
@@ -249,8 +249,8 @@ struct SharedEndpointArgs {
     #[arg(long, env = "DSH_RL_FORK_INSPECTOR_MAX_REVIEWS", default_value_t = 2)]
     fork_inspector_max_reviews: u32,
 
-    /// Minimum rollout steps before `ForkInspectorPlugin` triggers (default: 4).
-    #[arg(long, env = "DSH_RL_FORK_INSPECTOR_MIN_STEPS", default_value_t = 4)]
+    /// Minimum rollout steps before `ForkInspectorPlugin` triggers (default: 2 for blind deliverable/diff checks).
+    #[arg(long, env = "DSH_RL_FORK_INSPECTOR_MIN_STEPS", default_value_t = 2)]
     fork_inspector_min_steps: u32,
 
     /// Optional per-call Python execution timeout in milliseconds for `run_code` (default: 180000; paused during host tool calls).
@@ -678,13 +678,18 @@ fn resolve_fork_inspector(defaults: &SharedEndpointArgs, ptc_mode: PtcMode) -> b
     defaults.fork_inspector || ptc_mode == PtcMode::Pure
 }
 
-fn default_obs_pack_params(ptc_mode: PtcMode) -> (usize, u32) {
-    if ptc_mode == PtcMode::Pure {
-        // Pure-PTC emits curated Python prints; 48 KiB / 8 sends avoids over-packing
-        // while keeping safe archival on extreme outputs (Waves 7-8: W7c 57.64%, W8a 56.94%).
-        (49_152, 8)
-    } else {
-        (24_576, 6)
+fn default_obs_pack_params(_ptc_mode: PtcMode) -> (usize, u32) {
+    // 24 KiB / 6 full sends: captures 24-44 KiB exploration dumps while avoiding
+    // over-folding active code edits (Waves 2-11: W2a +8.93% Non-D5 p=0.014).
+    (24_576, 6)
+}
+
+fn resolve_adaptive_handoff_ratio(explicit: Option<f64>, ptc_mode: PtcMode) -> Option<f64> {
+    match explicit {
+        Some(v) if v <= 0.0 => None,
+        Some(v) => Some(v),
+        None if ptc_mode == PtcMode::Pure => Some(0.25),
+        None => None,
     }
 }
 
@@ -710,11 +715,16 @@ fn resolve_plugin_switches(
     if parsed_ptc_mode != PtcMode::Off {
         switches.ptc = true;
     }
-    // Empirically (Waves 5-8, N=1,296 Pure-PTC trials), static constitutions hurt
-    // Pure-PTC Non-D5 pass rate by -6.82% (p=0.0134). Disable under `auto` unless
-    // the caller selects an explicit profile or re-enables `kagari_constitution`.
-    if parsed_ptc_mode == PtcMode::Pure && is_auto_constitution(&defaults.constitution_profile) {
-        switches.kagari_constitution = false;
+    // Empirically (Waves 5-10, N=2,298 Pure-PTC trials), static constitutions hurt
+    // Pure-PTC Non-D5 pass rate by -6.50% (p=0.0063), while zero-LLM deterministic
+    // DirtyEditGuard lifts Non-D5 to 60.71% (W11b) with 0 regressions.
+    if parsed_ptc_mode == PtcMode::Pure {
+        if !defaults.disable_tier_a && enable_tier_a.unwrap_or(true) {
+            switches.dirty_edit_guard = true;
+        }
+        if is_auto_constitution(&defaults.constitution_profile) {
+            switches.kagari_constitution = false;
+        }
     }
     if defaults.self_goal {
         switches.goal = true;
@@ -843,7 +853,8 @@ async fn build_episode_runtime(
     }
     ta_cfg.compaction.trigger_tokens = handoff_trigger_tokens;
     ta_cfg.compaction.mode = handoff_mode;
-    ta_cfg.compaction.adaptive_budget_ratio = handoff_adaptive_budget_ratio;
+    ta_cfg.compaction.adaptive_budget_ratio =
+        resolve_adaptive_handoff_ratio(handoff_adaptive_budget_ratio, ptc_mode);
     ta_cfg.compaction.adaptive_min_context_tokens = handoff_adaptive_min_ctx_tokens;
     switches.apply_to_tier_a(&mut ta_cfg);
     let todos = builtin.todos.clone();
@@ -2051,10 +2062,20 @@ mod tests {
     }
 
     #[test]
-    fn pure_ptc_defaults_match_wave8_champion() {
+    fn pure_ptc_defaults_match_wave11_structural_champion() {
         let ep = sample_cli_args(&["--ptc-mode", "pure"]);
         let mode = PtcMode::parse(&ep.ptc_mode).unwrap();
         assert_eq!(mode, PtcMode::Pure);
+        assert_eq!(PtcLang::parse(&ep.ptc_lang).unwrap(), PtcLang::Ts);
+        assert_eq!(
+            ForkInspectorMode::parse(&ep.fork_inspector_mode).unwrap(),
+            ForkInspectorMode::Blind
+        );
+        assert_eq!(ep.handoff_trigger_tokens, 600_000);
+        assert_eq!(
+            resolve_adaptive_handoff_ratio(ep.handoff_adaptive_budget_ratio, mode),
+            Some(0.25)
+        );
         let switches = resolve_plugin_switches(
             &ep,
             None,
@@ -2067,12 +2088,13 @@ mod tests {
         )
         .unwrap();
         assert!(switches.ptc);
+        assert!(switches.dirty_edit_guard);
         assert!(
             !switches.kagari_constitution,
             "pure PTC auto profile must disable static constitution by default"
         );
         assert!(resolve_fork_inspector(&ep, mode));
-        assert_eq!(default_obs_pack_params(mode), (49_152, 8));
+        assert_eq!(default_obs_pack_params(mode), (24_576, 6));
     }
 
     #[test]

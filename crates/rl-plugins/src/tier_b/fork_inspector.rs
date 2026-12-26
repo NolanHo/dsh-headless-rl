@@ -45,10 +45,10 @@ pub enum ForkInspectorMode {
     /// Clean-slate blind adversarial verifier: receives ZERO parent conversation history or
     /// agent summary — only the verbatim original task prompt + cold host-collected workspace
     /// ground truth (`git status`, `git diff`, workspace files) and read-only tools.
+    #[default]
     Blind,
     /// Adversarial read-only verifier on shared prefix: distrusts unverified claims and requires
     /// at least one concrete read-only check unless verbatim post-final-edit full verification is visible.
-    #[default]
     Strict,
     /// Ultra-conservative 0-tool fast-path verifier (Wave 7 `W7d` baseline for A/B ablation).
     Fast,
@@ -101,9 +101,9 @@ pub struct ForkInspectorConfig {
 impl Default for ForkInspectorConfig {
     fn default() -> Self {
         Self {
-            mode: ForkInspectorMode::Strict,
+            mode: ForkInspectorMode::Blind,
             max_reviews: 2,
-            min_steps: 4,
+            min_steps: 2,
             max_inspector_steps: 4,
             max_inspector_tokens: 32_768,
             temperature: 0.0,
@@ -761,7 +761,10 @@ mod tests {
         let mut reg = PluginRegistry::new();
         reg.register_tool(Arc::new(DummyReadTool));
         let inspector = Arc::new(ForkInspectorPlugin::new(
-            ForkInspectorConfig::default(),
+            ForkInspectorConfig {
+                mode: ForkInspectorMode::Strict,
+                ..Default::default()
+            },
             handle.clone(),
         ));
         let reg = Arc::new(reg);

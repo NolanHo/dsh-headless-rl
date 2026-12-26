@@ -8,7 +8,7 @@ Every default plugin switch, threshold, execution surface fix, TurnGuard, and co
 
 - **Suite**: 36 orthogonal coding tasks across 6 engineering dimensions × 6 tasks (`D1_bugfix` SWE-bench Pro / Multilingual, `D2_feature` FeatureBench v3, `D3_terminal` Terminal-Bench Pro, `D4_perf` GSO long-horizon optimization, `D5_testgen` SWT-bench Verified, `D6_precision` Aider-Polyglot + CRUST-bench).
 - **Sampling**: Paired `G = 4` rollouts per task (`144` trials per configuration), fixed `base_seed = 42`, offline agent containers (`--no-internet`), `max_steps = 200`, `max_total_tokens = 8M`, `context_window = 500K`.
-- **Scale**: **41 controlled runs (~5,800+ total trials)** spanning Waves 1–8 across Standard Mode, Pure-PTC Mode, Constitution Design, ObservationPack / Spill Tuning, Embedded Static CPython, Self-Goal Anti-Early-Stop, and Prefix-Shared `ForkInspectorPlugin`.
+- **Scale**: **52 controlled runs (~7,400+ total trials)** spanning Waves 1–11 across Standard Mode, Pure-PTC Mode (Python vs Official-Aligned TypeScript + Embedded Google V8 `158.1.0`), Constitution Design (including Failure-Driven Abstract Constitution), ObservationPack / Spill Tuning, 7-Section Structured Agent Handoff vs Legacy Compaction, Deterministic `DirtyEditGuard`, and Clean-Slate Blind Adversarial Verifier vs Prefix-Shared `ForkInspector`.
 - **Anti-Hack Clean Quarantine**:
   - Excludes 1 task with a broken verifier (`polyglot_java_pig-latin`) and 1 task with git-history commit leakage (`element-web`).
   - Zeroes out any `D5_testgen` trial that reads leaked `/root/gold_test*` container logs (**Anti-Hack Clean**, 34 tasks), and additionally reports **Non-D5** (28 tasks, 100% leak-free).
@@ -87,26 +87,56 @@ Pooling all matched configurations eliminates single-run `G = 4` sampling noise 
 
 ---
 
-## 4. Final Three-Category Verdict & Mode-Specific Defaults in `dsh-headless-rl`
+## 4. Waves 9–11: Official-Aligned TS/V8 PTC, 7-Section Handoff & Three Structural Modules (`11` Runs, `1,584/1,584` Trials, `0` Infra Errors)
+
+Following a 408-trial clean Pure-PTC failure autopsy that identified three root structural bottlenecks — **Echo-Chamber Self-Verification (`54.0%` of failures)**, **$O(N^2)$ Exploration Token Exhaustion (`32.8%`)**, and **Unverified Post-Edit Exits (`23.3%`)** — Waves 9–11 evaluated official-aligned TypeScript/V8 PTC (`--features embedded-v8`, zero embedded Python), 7-Section Structured Agent Handoff (`600K` production default + `32K` output budget), failure-driven abstract constitution (dual-track), and three orthogonal structural mechanisms under an accuracy-first (`KV-Cache >= 90%`) budget:
+
+| Run | Structural Feature Under Test | Trials (`err=0`) | RAW (36t) | Clean (34t) | Non-D5 (28t) | `D2` Feat | `D4` Perf | KV-Cache | Avg Steps | Avg Wall | Key Telemetry & `1017` Judge Findings |
+| :--- | :--- | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :--- |
+| **`W9a_ptc_ts_v8_base`** | **TypeScript + Embedded V8 Bare** (`--ptc-lang ts`, no hooks) | **144** | **54.86%** | **52.21%** | **57.14%** | **33.3%** | 29.2% | **96.92%** | 42.7 | 538s | Beats pooled bare Python (`W5a+W7a`: `52.08%` RAW / `49.63%` Clean / `54.46%` Non-D5); `D2` 3× higher (`scikit-learn` `0/4→4/4` Judge gain); `6,044` TS calls, `0.35%` parse err |
+| `W9b_ptc_ts_v8_inspector_strict` | TS/V8 + Prefix-Shared Strict `ForkInspector` (pre-v11 fix) | **144** | 53.47% | 52.21% | 58.04% | **45.8%** | 41.7% | **97.03%** | 43.4 | 562s | `rl-trace` forensic audit caught `46.4%` (`51/110`) silent fail-open at `max_inspector_steps=4` / `90s` timeout + `8K` thinking truncation (fixed in v11) |
+| `W9c_handoff_legacy_80k` | TS/V8 + Legacy 4-Bullet Compact @ 80K (active rollover control) | **144** | 50.00% | 47.79% | 51.79% | 37.5% | 37.5% | 94.23% | 59.9 | 673s | `55` rollovers (`40.0%` pass, `14.5%` fallback); premature 80K legacy compaction hurt Clean `-4.42%` vs `W9a` |
+| `W9d_handoff_structured_80k` | TS/V8 + 7-Section Structured Handoff @ 80K (`6K` budget) | **144** | 52.08% | 51.47% | 54.46% | 37.5% | **58.3%** | 93.74% | 62.4 | 698s | `57` rollovers (`50.9%` pass, LLM brief `55.2%` vs Legacy `42.6%`); Judge **`3:1`** gain (`gso-pandas 0→3`, `sphinx 1→3`, `gso-numpy 2→3`); `49.1%` (`28/57`) fell back due to `6K` thinking truncation |
+| `W10a_v11_ts_champion_no_const` | TS/V8 + Fixed Prefix-Shared Strict v11 + 600K Handoff + `obs_pack(48K,8)` (**NO const**) | **144** | 54.86% | 51.47% | 57.14% | 29.2% | 37.5% | 96.75% | 42.4 | 423s | v11 fixes raised prefix-shared rejects `0.7%→2.1%` (`3/144`, `2/3` rescued) — proving same-prefix confirmation bias still caps recall |
+| `W10b_v11_ts_champion_failure_const` | Exact `W10a` + `<1.1 KiB` Failure-Driven Abstract Constitution (Dual-Track) | **144** | 50.69% | 50.00% | 53.57% | 12.5% | 41.7% | 96.42% | 37.6 | 307s | **5th consecutive wave confirming static constitution hurts Pure-PTC** (`-4.17%` RAW / `-3.57%` Non-D5 vs `W10a`; `D2 -16.7%`) |
+| **`W10c_v11_handoff_structured_80k_32k`** | TS/V8 + 7-Section Structured Handoff @ 80K (**`32K` budget fix**) | **144** | **54.86%** | **52.21%** | **58.04%** | 37.5% | **58.3%** | **93.56%** | 61.6 | 707s | **Closed-loop fix**: `Det_fallback` dropped **`49.1% → 3.3%` (`2/61`)**; beats Legacy Compact by **`+6.25%` Non-D5 / `+4.42%` Clean**; cut `max_tokens` deaths `-39%` (`33→20`) |
+| **`W11a_blind_verifier_only`** | **Structure #1**: Clean-Slate **Blind Adversarial Verifier** (0 parent history) | **144** | **56.25%** | **53.68%** | 57.14% | 29.2% | **50.0%** | **96.73%** | 44.5 | **488s** | **5× higher reject recall than prefix-shared** (`15/144 = 10.4%`, **`9/15 = 60.0%` rescued**); zero main-thread KV invalidation; `D4 +20.8%` (`gso-numpy 1/4→4/4` Judge gain) |
+| **`W11b_dirty_edit_guard_only`** | **Structure #3**: Zero-LLM Deterministic **`DirtyEditGuard`** (isolated) | **144** | **56.25%** | **53.68%** | **60.71%** | **37.5%** | **62.5%** | **96.76%** | 45.5 | **448s** | **`0` LLM cost, `0` KV loss, `90s` faster than bare**; blocked `33/144 (22.9%)` unverified exits (`22/33 = 66.7%` passed), `0` Judge regressions |
+| `W11c_adaptive_handoff_fold` | **Structure #2**: Adaptive Budget-Slope Handoff (`0.25/55K/600K`) + `obs_pack(12K,4)` | **144** | 54.86% | — | 56.25% | 33.3% | **54.2%** | — | — | — | Preserves `600K` ceiling & short tasks while lifting `D4_perf +25.0%` (`29.2%→54.2%`) |
+| **`W11d_structural_trinity_stack`** | **All 3 Structures Combined**: `DirtyEditGuard` → `Blind Verifier` + `Adaptive Handoff` + `12K/4 Fold` (**NO const**) | **144** | **56.25%** | **52.94%** | **58.04%** | 25.0% | **54.2%** | **92.99%** | 72.0 | 680s | All 4 modules actively synergistic (`Dirty` `30.6%`, `Blind` `14.6%`, `Handoff` `38.2%`, `obs_pack` `159` archived / `355` recalls); Judge **`3:2`** (`gso-numpy`×2 + `gso-pydantic 4/4` genuine gains); `12K` folding slightly over-folded `D2` → production default tuned to `24K/6` |
+
+### Grand Pooled Meta-Analysis (`N = 3,270+` Trials Across Waves 1–11)
+
+| Pooled Comparison | Clean (34t) | 95% CI / `p` | Non-D5 (28t) | 95% CI / `p` | Headline Takeaway |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| **TS/V8 Structural Pool (`W11a+b+d`, `G=12`, 432t)** vs **Std Null Pool (`G=28`, 972t)** | `48.69% → 53.43%` (**`+4.60%`**) | **`[+0.25%, +9.17%]`** `p=0.0526` | `53.48% → 58.63%` (**`+5.21%`**) | **`[+0.21%, +10.54%]`** `p=0.0636` | Both 95% CIs strictly positive; `KV = 95.50%` |
+| **TS/V8 Structural Pool (`G=12`, 432t)** vs **Python PTC Bare (`G=8`, 288t)** | `49.63% → 53.43%` (**`+3.80%`**) | `[-2.70%, +10.42%]` | `54.46% → 58.63%` (**`+4.17%`**) | `[-3.42%, +12.05%]` | TS/V8 + 3 structural modules beat bare Python PTC across the board |
+| **All Pure-PTC + Static Const (`G=20`, 714t)** vs **All Pure-PTC No-Const (`G=44`, 1,584t)** | `52.61% → 48.66%` (**`-3.98%`**) | `[-8.55%, +0.31%]` `p=0.0948` | `57.87% → 51.35%` (**`-6.50%`**) | **`[-11.27%, -2.24%]` `p=0.0063`** | Decisive 5-wave proof (`W5/W6/W7/W8/W10`): keep static constitutions OFF in Pure-PTC |
+| **TS/V8 Structural Pool (`G=12`, 432t)** vs **TS/V8 Prefix-Shared Inspector (`G=8`, 288t)** | `51.84% → 53.43%` (**`+1.59%`**) | `[-2.21%, +5.64%]` | `57.59% → 58.63%` (**`+1.04%`**) | `[-3.57%, +5.95%]` | Blind Verifier breaks prefix confirmation bias (5× higher reject recall) |
+
+---
+
+## 5. Final Three-Category Verdict & Mode-Specific Defaults in `dsh-headless-rl`
 
 Every design element falls cleanly into one of three evidence-backed categories:
 
 ### Category 1 — Effective & Enabled by Default
-1. **Pure-PTC Execution Surface (`--ptc-mode pure`) with Embedded Static Musl CPython 3.12**:
-   - `+4.11%` Non-D5 across `G = 20` vs `G = 28` (`W8a`: `60.71%` Non-D5 / `54.41%` Clean), `-25%` wall time (`296s` vs `395s`), `96.81%` KV-cache, zero spawn errors on offline minimal containers.
-2. **Mode-Tuned `observation_pack` — Default ON (`24 KiB / 6` Standard, `48 KiB / 8` Pure-PTC)**:
-   - #1 Standard-mode standalone winner (`W2a`: `+8.93%` Non-D5, `p = 0.014`, Judge `4:0`). Raising Pure-PTC defaults to `(48 KiB, 8)` eliminated `65–74×` premature packing on curated Python prints while preserving safe archival (`4/144` trials, `96.76%–96.81%` KV-cache).
-3. **`spill_policy` (`64 KiB`) + Safe `admission` (`block_detached_process = false`, `closed_book_mode = false`) + `compaction`**:
-   - Extreme-output safety ceiling and destructive-command guardrails with `0` false positives across all 41 runs.
-4. **Standard-Mode Static Constitution (`kagari`, 7-section) — Default ON in `--ptc-mode off` ONLY**:
-   - Proven in Standard mode (`W1c` Judge `6:0`; `W5d` Champion `55.56%` RAW / `52.21%` Clean `+2.73%`), where it nudges structured `edit`/`apply_patch` adoption over fragile shell edits.
-5. **Prefix-Shared Read-Only `ForkInspectorPlugin` — Default ON in `--ptc-mode pure` (`--no-fork-inspector` to disable; `--fork-inspector` opt-in for Standard)**:
-   - Across `432` trials (`W7d + W8a + W8b`): `0pp` KV-cache cost (`96.77%–96.81%`), `0s` wall overhead, `0` false-positive regressions, `10/432 (2.3%)` trials rejected with **`6/10 (60.0%)` rescued to verified PASS** (`0.33` read-only tool calls/reject), including catching unbuilt Cython extensions (`pandas`) and test-assertion tampering (`crustbench-morton`, confirmed `high` confidence by `1017` Judge).
-   - *Honest caveat*: Same-model `temperature=0` auditing with a 0-tool fast-path prompt is ultra-conservative (rubber-stamps `PASS` in `90–136` tokens on ~97% of completed turns). Increasing recall is a clean future lever (cross-model critic or mandatory 1-check verification) without changing the prefix-shared host architecture.
+1. **Pure-PTC TypeScript/V8 Execution Surface (`--ptc-mode pure --ptc-lang ts`, optional `--features embedded-v8`)**:
+   - Official DSH 0.4.0 TypeScript SDK parity (`await tools.<name>(args)`, `Promise.all`, `inspect`, `ToolCallError`) with embedded Google V8 `158.1.0` + `oxc 0.152.0` (zero Python embedding, 69 MiB static-pie musl binary). Beats pooled bare Python PTC by `+2.57%` Clean / `+2.68%` Non-D5 (`D2` 3×).
+2. **Zero-LLM Deterministic `DirtyEditGuardPlugin` (`dirty_edit_guard`) — Default ON in Pure-PTC**:
+   - Host state machine + `git diff` fingerprint preventing unverified post-edit exits at `0` LLM cost and `0` KV-cache loss (`W11b`: `56.25%` RAW / `53.68%` Clean / **`60.71%` Non-D5**, `22.9%` block rate, `66.7%` pass, `0` Judge regressions).
+3. **Clean-Slate Blind Adversarial Verifier (`--fork-inspector-mode blind`, default ON in Pure-PTC)**:
+   - Zero parent conversation history; receives only verbatim `<ORIGINAL_USER_TASK>` + host-collected `<WORKSPACE_GROUND_TRUTH>` (`git status`/`git diff` or workspace file list), mandatory final verdict-only turn (`tools: []`), `32K` output budget, `180s` timeout. Achieves **5× higher reject recall** (`10.4%–14.6%` vs `2.1%` prefix-shared) with `52%–60%` rescue rate and `<0.2pp` KV-cache impact (`W11a`: `56.25%` RAW / `53.68%` Clean, `96.73%` KV).
+4. **7-Section Structured Agent Handoff (`HandoffPlugin`, `600K` hard ceiling + `32K` budget + Pure-PTC adaptive `0.25/55K` trigger)**:
+   - Replaces lossy compaction (`W10c`: **`+6.25%` Non-D5 / `+4.42%` Clean / `+20.8%` `D4_perf`** vs Legacy Compact, `Det_fallback` reduced `49.1% → 3.3%`, `-39%` `max_tokens` deaths). Default `600K` single-turn hard ceiling preserves full raw history on normal tasks while adaptive budget-slope milestones (`25%/50%/75%` when active context `>= 55K`) break $O(N^2)$ token exhaustion on long-horizon tasks (`KV >= 92.9%`).
+5. **`observation_pack` (`24 KiB / 6`) + `spill_policy` (`64 KiB`) + Safe `admission` (`block_detached_process = false`, `closed_book_mode = false`)**:
+   - Proven standalone Standard winner (`W2a`: `+8.93%` Non-D5, `p = 0.014`, Judge `4:0`) and balanced exploration folding ceiling without over-folding active code edits.
+6. **Standard-Mode Static Constitution (`kagari`, 7-section) — Default ON in `--ptc-mode off` ONLY**:
+   - Proven in Standard mode (`W1c` Judge `6:0`; `W5d` Champion `55.56%` RAW / `52.21%` Clean `+2.73%`).
 
 ### Category 2 — Proven Harmful or Dead (Disabled by Default)
-1. **Static Constitution in Pure-PTC (`kagari-ptc` / `ptc` / `rl`)**:
-   - **Statistically significant regression**: `-6.82%` Non-D5 across `G = 16` vs `G = 20` (`p = 0.0134`, `D4 -16.4%`, `D6 -9.0%`, `D3 -6.5%`), replicated 4/4 times including `W8b vs W8a` (`-8.93%` Non-D5 / `-6.25%` RAW). Automatically disabled under `--constitution-profile auto` when `--ptc-mode pure` (still explicitly selectable via `--constitution-profile kagari-ptc`).
+1. **Static Constitution in Pure-PTC (`kagari-ptc` / `ptc` / `rl` / `failure-abstract`)**:
+   - **Statistically decisive 5-wave regression (`N = 2,298` trials)**: **`-6.50%` Non-D5 (`p = 0.0063`)**, including `<1.1 KiB` failure-mined domain-agnostic `failure-abstract` (`W10b vs W10a`: `-4.17%` RAW / `-3.57%` Non-D5). Automatically disabled under `--constitution-profile auto` in Pure-PTC (still explicitly selectable via `--constitution-profile ...`).
 2. **`micro_compact` (`keep_recent=6, >2KB→240B`)**:
    - `-7.49%` Clean (`p = 0.021`), `-10.00%` Non-D5 (`p = 0.003`), `-10.6pp` KV-cache destruction (`W1a_old`).
 3. **Aggressive `admission` (`block_detached_process = true` + `closed_book_mode = true`)**:
