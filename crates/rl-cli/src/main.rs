@@ -154,6 +154,17 @@ struct SharedEndpointArgs {
     #[arg(long, env = "DSH_RL_HANDOFF_MODE", default_value = "structured")]
     handoff_mode: String,
 
+    /// Optional cumulative token-budget milestone ratio triggering adaptive O(N^2)-preventing
+    /// handoffs (e.g. `0.25` triggers at 25%/50%/75% of `max_total_tokens` when active context
+    /// exceeds `--handoff-adaptive-min-ctx-tokens`).
+    #[arg(long, env = "DSH_RL_HANDOFF_ADAPTIVE_BUDGET_RATIO")]
+    handoff_adaptive_budget_ratio: Option<f64>,
+
+    /// Minimum active single-turn context tokens required before adaptive budget-slope handoff
+    /// may fire (default: 55000).
+    #[arg(long, env = "DSH_RL_HANDOFF_ADAPTIVE_MIN_CTX_TOKENS", default_value_t = 55_000)]
+    handoff_adaptive_min_ctx_tokens: u64,
+
     /// Keep earlier-turn `reasoning_content` across new user turns instead of clearing it.
     #[arg(long, default_value_t = false)]
     no_clear_thinking_on_new_turn: bool,
@@ -222,7 +233,7 @@ struct SharedEndpointArgs {
     #[arg(long, env = "DSH_RL_NO_FORK_INSPECTOR", default_value_t = false)]
     no_fork_inspector: bool,
 
-    /// Critic strictness mode for `ForkInspectorPlugin`: `strict` (adversarial read-only audit) or `fast` (0-tool fast-path).
+    /// Critic strictness mode for `ForkInspectorPlugin`: `blind` (clean-slate zero-parent-history adversarial verifier), `strict` (prefix-shared adversarial audit), or `fast` (0-tool fast-path).
     #[arg(long, env = "DSH_RL_FORK_INSPECTOR_MODE", default_value = "strict")]
     fork_inspector_mode: String,
 
@@ -753,6 +764,8 @@ async fn build_episode_runtime(
     goal_max_rounds: u32,
     handoff_trigger_tokens: Option<u64>,
     handoff_mode: HandoffMode,
+    handoff_adaptive_budget_ratio: Option<f64>,
+    handoff_adaptive_min_ctx_tokens: u64,
     closed_book_mode: bool,
     strict_rl_hygiene: bool,
     block_detached_process: bool,
@@ -830,6 +843,8 @@ async fn build_episode_runtime(
     }
     ta_cfg.compaction.trigger_tokens = handoff_trigger_tokens;
     ta_cfg.compaction.mode = handoff_mode;
+    ta_cfg.compaction.adaptive_budget_ratio = handoff_adaptive_budget_ratio;
+    ta_cfg.compaction.adaptive_min_context_tokens = handoff_adaptive_min_ctx_tokens;
     switches.apply_to_tier_a(&mut ta_cfg);
     let todos = builtin.todos.clone();
     let todo_provider = Arc::new(move || todos.snapshot_lines());
@@ -1091,6 +1106,8 @@ async fn handle_rpc_request(
                             .unwrap_or(defaults.handoff_trigger_tokens),
                     ),
                     parsed_handoff_mode,
+                    defaults.handoff_adaptive_budget_ratio,
+                    defaults.handoff_adaptive_min_ctx_tokens,
                     params.closed_book_mode.unwrap_or(defaults.closed_book_mode),
                     params.strict_rl_hygiene.unwrap_or(defaults.strict_rl_hygiene),
                     defaults.block_detached_process,
@@ -1442,6 +1459,8 @@ async fn main() -> Result<()> {
                 goal_max_rounds,
                 Some(endpoint.handoff_trigger_tokens),
                 parsed_handoff_mode,
+                endpoint.handoff_adaptive_budget_ratio,
+                endpoint.handoff_adaptive_min_ctx_tokens,
                 endpoint.closed_book_mode,
                 endpoint.strict_rl_hygiene,
                 endpoint.block_detached_process,
@@ -1633,6 +1652,8 @@ async fn main() -> Result<()> {
                         8,
                         Some(ep.handoff_trigger_tokens),
                         parsed_handoff_mode,
+                        ep.handoff_adaptive_budget_ratio,
+                        ep.handoff_adaptive_min_ctx_tokens,
                         ep.closed_book_mode,
                         ep.strict_rl_hygiene,
                         ep.block_detached_process,
@@ -1808,6 +1829,8 @@ async fn main() -> Result<()> {
                         8,
                         Some(ep.handoff_trigger_tokens),
                         parsed_handoff_mode,
+                        ep.handoff_adaptive_budget_ratio,
+                        ep.handoff_adaptive_min_ctx_tokens,
                         ep.closed_book_mode,
                         ep.strict_rl_hygiene,
                         ep.block_detached_process,

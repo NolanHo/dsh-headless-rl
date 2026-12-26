@@ -79,12 +79,22 @@ pub struct HandoffConfig {
     pub trigger_ratio: f64,
     /// Minimum number of trailing messages kept verbatim (default: `10`).
     pub keep_recent_messages: usize,
-    /// Max output tokens for the handoff brief LLM request (default: `6144` so thinking models never truncate).
+    /// Max output tokens for the handoff brief LLM request (default: `32_768` so thinking models never exhaust budget in `reasoning_content` and fall back to deterministic truncation).
     pub summary_max_tokens: u32,
     /// Consecutive handoff generation failures before deterministic fallback (default: `2`).
     pub max_pressure_failures: u32,
     /// Prompt framing mode (`structured`, `no-dead-ends`, or `legacy-compact`).
     pub mode: HandoffMode,
+    /// Optional cumulative token-budget milestone interval triggering adaptive O(N^2)-preventing
+    /// handoffs (e.g. `Some(0.25)` triggers at 25%, 50%, 75% of `max_total_tokens` whenever
+    /// active context exceeds `adaptive_min_context_tokens`). `None` by default so short tasks
+    /// keep 100% raw history until `trigger_tokens` (`600K`).
+    pub adaptive_budget_ratio: Option<f64>,
+    /// Minimum active single-turn context tokens required before adaptive budget-slope handoff
+    /// may fire (default: `55_000`). Prevents premature handoff on short/medium sessions.
+    pub adaptive_min_context_tokens: u64,
+    /// Maximum number of adaptive budget-slope handoffs per session (default: `3`).
+    pub adaptive_max_handoffs: u32,
 }
 
 impl Default for HandoffConfig {
@@ -93,9 +103,12 @@ impl Default for HandoffConfig {
             trigger_tokens: Some(600_000),
             trigger_ratio: 0.80,
             keep_recent_messages: 10,
-            summary_max_tokens: 6144,
+            summary_max_tokens: 32_768,
             max_pressure_failures: 2,
             mode: HandoffMode::Structured,
+            adaptive_budget_ratio: None,
+            adaptive_min_context_tokens: 55_000,
+            adaptive_max_handoffs: 3,
         }
     }
 }
@@ -541,6 +554,7 @@ impl PreStepHook for HandoffPlugin {
 
         let older = &messages[prefix_end..split_idx];
         let mut economic_eval = None;
+        let mut adaptive_triggered = false;
         if let Some(gate) = &self.economic_gate {
             let window_near = effective_tokens
                 >= context_window.saturating_sub(gate.config().reserve_tokens);
@@ -569,8 +583,37 @@ impl PreStepHook for HandoffPlugin {
             }
             economic_eval = Some(eval);
         } else if effective_tokens < threshold {
-            return Ok(PreStepDecision::Continue);
+            // Check structural budget-slope adaptive trigger (breaks O(N^2) exploration burn
+            // on long-horizon tasks without ever disturbing short/medium sessions).
+            let should_adaptive = if let Some(ratio) = self.config.adaptive_budget_ratio
+                && ratio > 0.0
+                && usage_ctx.max_total_tokens > 0
+                && effective_tokens >= self.config.adaptive_min_context_tokens
+            {
+                let prev_handoffs = {
+                    let map = self.states.lock().unwrap();
+                    map.get(&ctx.session_id)
+                        .map(|s| s.handoff_count)
+                        .unwrap_or(0)
+                };
+                if prev_handoffs < self.config.adaptive_max_handoffs {
+                    let next_milestone = ((usage_ctx.max_total_tokens as f64)
+                        * ratio
+                        * ((prev_handoffs + 1) as f64))
+                        as u64;
+                    usage_ctx.cumulative_usage.total_tokens() >= next_milestone
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if !should_adaptive {
+                return Ok(PreStepDecision::Continue);
+            }
+            adaptive_triggered = true;
         }
+        let _ = adaptive_triggered;
 
         let touched_files = extract_touched_files(older);
         let active_todos = self
@@ -730,7 +773,7 @@ mod tests {
         let cfg = HandoffConfig::default();
         assert_eq!(cfg.trigger_tokens, Some(600_000));
         assert_eq!(cfg.mode, HandoffMode::Structured);
-        assert_eq!(cfg.summary_max_tokens, 6144);
+        assert_eq!(cfg.summary_max_tokens, 32_768);
     }
 
     #[test]
@@ -797,6 +840,7 @@ mod tests {
             context_window: 750_000,
             steps_taken: 10,
             max_steps: 200,
+            max_total_tokens: 8_000_000,
         };
         plugin.before_step(&ctx, &mut msgs, &usage).await.unwrap();
         assert!(llm.last_prompt.lock().unwrap().contains("Failed Hypotheses & Dead Ends"));
@@ -837,11 +881,77 @@ mod tests {
             context_window: 750_000,
             steps_taken: 10,
             max_steps: 200,
+            max_total_tokens: 8_000_000,
         };
         plugin.before_step(&ctx, &mut msgs, &usage).await.unwrap();
         assert_eq!(msgs.len(), 5);
         plugin.before_step(&ctx, &mut msgs, &usage).await.unwrap();
         assert_eq!(msgs.len(), 4);
         assert!(msgs[1].content.as_deref().unwrap().contains("Deterministic fallback handoff"));
+    }
+
+    #[tokio::test]
+    async fn adaptive_budget_slope_handoff_skips_short_tasks_and_fires_at_milestone() {
+        let llm = Arc::new(FakeLlm {
+            reply: Some("1. Task\n7. Immediate Next Action: finish edits".into()),
+            fail: false,
+            last_prompt: Mutex::new(String::new()),
+        });
+        let plugin = HandoffPlugin::new(
+            HandoffConfig {
+                trigger_tokens: Some(600_000),
+                keep_recent_messages: 2,
+                adaptive_budget_ratio: Some(0.25),
+                adaptive_min_context_tokens: 55_000,
+                adaptive_max_handoffs: 3,
+                ..Default::default()
+            },
+            None,
+        );
+        let ctx = make_ctx(llm);
+        let mut msgs = vec![
+            ChatMessage::system("sys"),
+            ChatMessage::user("task"),
+            ChatMessage::assistant(Some("explore 1".into()), None, vec![]),
+            ChatMessage::user("u1"),
+            ChatMessage::assistant(Some("recent".into()), None, vec![]),
+            ChatMessage::user("recent 2"),
+        ];
+
+        // Short task: cumulative < 25% of 8M -> must NOT fire even if active ctx >= 55K
+        let short_usage = StepUsageContext {
+            last_step_usage: Some(TokenUsage {
+                input_tokens: 70_000,
+                ..Default::default()
+            }),
+            cumulative_usage: TokenUsage {
+                input_tokens: 1_000_000,
+                ..Default::default()
+            },
+            context_window: 750_000,
+            steps_taken: 15,
+            max_steps: 200,
+            max_total_tokens: 8_000_000,
+        };
+        plugin.before_step(&ctx, &mut msgs, &short_usage).await.unwrap();
+        assert_eq!(msgs.len(), 6, "short task below 25% burn must keep raw history");
+
+        // Long task: cumulative >= 2M (25% of 8M) AND active ctx >= 55K -> MUST fire!
+        let long_usage = StepUsageContext {
+            last_step_usage: Some(TokenUsage {
+                input_tokens: 80_000,
+                ..Default::default()
+            }),
+            cumulative_usage: TokenUsage {
+                input_tokens: 2_100_000,
+                ..Default::default()
+            },
+            context_window: 750_000,
+            steps_taken: 40,
+            max_steps: 200,
+            max_total_tokens: 8_000_000,
+        };
+        plugin.before_step(&ctx, &mut msgs, &long_usage).await.unwrap();
+        assert!(msgs[1].content.as_deref().unwrap().contains("[Agent Handoff Brief #1 mode=structured]"));
     }
 }

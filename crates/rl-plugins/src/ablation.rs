@@ -148,6 +148,15 @@ pub const PLUGIN_CATALOG: &[PluginDescriptor] = &[
         hooks: &["turn_guard"],
         description: "In-process async child agent delegation with depth cap and turn guard (opt-in for multi-agent RL)",
     },
+    PluginDescriptor {
+        id: "dirty_edit_guard",
+        aliases: &["dirty_guard", "edit_verify_gate"],
+        tier: "tier_a",
+        default_enabled: false,
+        tools: &[],
+        hooks: &["pre_tool", "post_tool", "turn_guard"],
+        description: "Zero-LLM deterministic host state machine blocking turn exit when workspace files were modified after the last passing verification",
+    },
     // Tier B advanced plugins (4)
     PluginDescriptor {
         id: "ptc",
@@ -285,6 +294,7 @@ pub struct PluginSwitchSet {
     pub compaction: bool,
     pub code_structure: bool,
     pub subagent: bool,
+    pub dirty_edit_guard: bool,
     // Tier B
     pub ptc: bool,
     pub skills: bool,
@@ -319,6 +329,7 @@ impl Default for PluginSwitchSet {
             compaction: true,
             code_structure: false,
             subagent: false,
+            dirty_edit_guard: false,
             ptc: false,
             skills: true,
             mcp: true,
@@ -351,6 +362,7 @@ impl PluginSwitchSet {
             self.compaction = false;
             self.code_structure = false;
             self.subagent = false;
+            self.dirty_edit_guard = false;
         }
         if !enable_tier_b {
             self.ptc = false;
@@ -394,6 +406,7 @@ impl PluginSwitchSet {
             "compaction" => self.compaction = enabled,
             "code_structure" => self.code_structure = enabled,
             "subagent" => self.subagent = enabled,
+            "dirty_edit_guard" => self.dirty_edit_guard = enabled,
             "ptc" => self.ptc = enabled,
             "skills" => self.skills = enabled,
             "mcp" => self.mcp = enabled,
@@ -442,6 +455,7 @@ impl PluginSwitchSet {
         cfg.enable_compaction = self.compaction;
         cfg.enable_code_structure = self.code_structure;
         cfg.enable_subagent = self.subagent;
+        cfg.enable_dirty_edit_guard = self.dirty_edit_guard;
     }
 
     /// Apply this switch set onto a `TierBConfig`.
@@ -479,7 +493,7 @@ impl PluginSwitchSet {
             .collect()
     }
 
-    fn as_pairs(&self) -> [(&'static str, bool); 24] {
+    fn as_pairs(&self) -> [(&'static str, bool); 25] {
         [
             ("bash", self.bash),
             ("jobs", self.jobs),
@@ -494,6 +508,7 @@ impl PluginSwitchSet {
             ("compaction", self.compaction),
             ("code_structure", self.code_structure),
             ("subagent", self.subagent),
+            ("dirty_edit_guard", self.dirty_edit_guard),
             ("ptc", self.ptc),
             ("skills", self.skills),
             ("mcp", self.mcp),
@@ -547,7 +562,7 @@ mod tests {
 
     #[test]
     fn supports_leave_one_out_and_additive_ablations_across_all_24_plugins() {
-        assert_eq!(PLUGIN_CATALOG.len(), 24);
+        assert_eq!(PLUGIN_CATALOG.len(), 25);
 
         // Leave-one-out & opt-in via aliases & hyphenated names across all 24 plugins
         let mut set = PluginSwitchSet::default();

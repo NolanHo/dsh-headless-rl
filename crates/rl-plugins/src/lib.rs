@@ -18,8 +18,8 @@ pub use sol_pi::{
     register_sol_pi, register_sol_pi_with_jobs, render_constitution,
 };
 pub use tier_a::{
-    CompactionConfig, CompactionPlugin, HandoffConfig, HandoffMode, HandoffPlugin, TierAConfig,
-    register_tier_a, register_tier_a_with_economic_gate,
+    CompactionConfig, CompactionPlugin, DirtyEditGuardConfig, DirtyEditGuardPlugin, HandoffConfig,
+    HandoffMode, HandoffPlugin, TierAConfig, register_tier_a, register_tier_a_with_economic_gate,
 };
 pub use tier_b::{
     ForkInspectorConfig, ForkInspectorMode, ForkInspectorPlugin, PtcLang, PtcMode, TierBConfig,

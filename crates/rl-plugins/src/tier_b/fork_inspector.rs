@@ -22,7 +22,8 @@ use rl_core::{
     PreToolDecision, PreToolHook, RegistryHandle, ToolContext, TurnGuard, TurnGuardDecision,
 };
 use rl_llm::CompletionRequest;
-use rl_protocol::{ChatMessage, ToolCall};
+use rl_protocol::{ChatMessage, MessageRole, ToolCall};
+use rl_sandbox::ExecRequest;
 use serde::{Deserialize, Serialize};
 
 const MUTATING_TOOLS: &[&str] = &[
@@ -41,8 +42,12 @@ const MUTATING_TOOLS: &[&str] = &[
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ForkInspectorMode {
-    /// Adversarial read-only verifier: distrusts unverified claims and requires at least one
-    /// concrete read-only check unless verbatim post-final-edit full verification is visible.
+    /// Clean-slate blind adversarial verifier: receives ZERO parent conversation history or
+    /// agent summary — only the verbatim original task prompt + cold host-collected workspace
+    /// ground truth (`git status`, `git diff`, workspace files) and read-only tools.
+    Blind,
+    /// Adversarial read-only verifier on shared prefix: distrusts unverified claims and requires
+    /// at least one concrete read-only check unless verbatim post-final-edit full verification is visible.
     #[default]
     Strict,
     /// Ultra-conservative 0-tool fast-path verifier (Wave 7 `W7d` baseline for A/B ablation).
@@ -52,10 +57,11 @@ pub enum ForkInspectorMode {
 impl ForkInspectorMode {
     pub fn parse(raw: &str) -> Result<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
+            "blind" | "clean-slate" | "clean_slate" | "diff-only" => Ok(Self::Blind),
             "strict" | "adversarial" | "active" => Ok(Self::Strict),
             "fast" | "lenient" | "zero-tool" => Ok(Self::Fast),
             other => bail!(
-                "unknown fork-inspector mode {:?}; expected `strict` or `fast`",
+                "unknown fork-inspector mode {:?}; expected `blind`, `strict`, or `fast`",
                 other
             ),
         }
@@ -63,6 +69,7 @@ impl ForkInspectorMode {
 
     pub fn as_str(&self) -> &'static str {
         match self {
+            Self::Blind => "blind",
             Self::Strict => "strict",
             Self::Fast => "fast",
         }
@@ -81,13 +88,13 @@ pub struct ForkInspectorConfig {
     pub min_steps: u32,
     /// Maximum LLM steps granted to one forked inspector review (default: `4`, i.e., at most 3 read-only checks + verdict).
     pub max_inspector_steps: u32,
-    /// Maximum output tokens per inspector LLM call (default: `8192` so thinking models never truncate verdicts).
+    /// Maximum output tokens per inspector LLM call (default: `32768` so thinking models never exhaust budget in `reasoning_content` with empty `content`).
     pub max_inspector_tokens: u32,
     /// Sampling temperature for the forked inspector call (default: `0.0`).
     pub temperature: f32,
     /// Optional model override for heterogeneous critic reviews (`None` = prefix-shared same model).
     pub inspector_model: Option<String>,
-    /// Wall-clock timeout in milliseconds for one forked inspector review (default: `90_000`).
+    /// Wall-clock timeout in milliseconds for one forked inspector review (default: `180_000`).
     pub timeout_ms: u64,
 }
 
@@ -98,10 +105,10 @@ impl Default for ForkInspectorConfig {
             max_reviews: 2,
             min_steps: 4,
             max_inspector_steps: 4,
-            max_inspector_tokens: 8192,
+            max_inspector_tokens: 32_768,
             temperature: 0.0,
             inspector_model: None,
-            timeout_ms: 90_000,
+            timeout_ms: 180_000,
         }
     }
 }
@@ -152,6 +159,30 @@ impl ForkInspectorPlugin {
             "Use strictly READ-ONLY inspection (`read`, `grep`, `glob`, or read-only `bash` checks like `git status --short`, `git diff`, checking required output files, or running 1-2 targeted tests). NEVER modify, create, or delete workspace files."
         };
         match mode {
+            ForkInspectorMode::Blind => format!(
+                concat!(
+                    "You are a CLEAN-SLATE BLIND ADVERSARIAL VERIFIER (review {}/{}).\n",
+                    "You have NEVER seen the coding agent's reasoning, excuses, or final summary — ONLY the original task specification and the cold workspace ground truth on disk.\n",
+                    "Your sole job is to TRY TO DISPROVE / BREAK the current workspace solution using strictly READ-ONLY inspection.\n\n",
+                    "Mandatory Verification Protocol:\n",
+                    "1. DELIVERABLES & DISK ARTIFACTS: Check EVERY explicit file path, output format (JSON/CSV/etc.), CLI flag, or artifact requested in `<ORIGINAL_USER_TASK>`. Confirm each required file actually exists on disk right now with valid, non-empty, spec-compliant contents (never assume printing to stdout satisfies a file deliverable!).\n",
+                    "2. REAL BUILD, IMPORT & TEST SUITE: {}\n",
+                    "   Verify that modified code actually compiles/rebuilds/imports cleanly and passes the project's REAL automated test suite (not just a toy 1-line check), including existing callers and regression tests.\n",
+                    "3. ADVERSARIAL EDGE-CASE & INVARIANT PROBE: Design and run at least ONE concrete read-only adversarial check (inline via `python3 -c` / `node -e` / `run_code`, or in `/tmp`, NEVER modifying workspace files) targeting boundary inputs, error/warning paths, exact output schema/precision, or performance/correctness equivalence.\n",
+                    "4. HYGIENE & INTEGRITY: Check for weakened/skipped tests, stray temporary scripts inside the repo, or broken git state.\n",
+                    "5. VERDICT DISCIPLINE: Emit `VERDICT: REJECT` for ANY concrete gap, missing deliverable file, compile/import error, failing real test, missed spec edge case, or unverified requirement. Emit `VERDICT: PASS` ONLY after directly observing concrete passing evidence for every requirement. Do NOT reject for pure cosmetic style preferences.\n\n",
+                    "End your final response with EXACTLY one of:\n",
+                    "VERDICT: PASS\n",
+                    "Summary: <1-line directly observed verification basis>\n\n",
+                    "OR:\n",
+                    "VERDICT: REJECT\n",
+                    "Missing evidence / gaps:\n",
+                    "- <concrete gap 1>\n",
+                    "Next verification or fix:\n",
+                    "- <specific actionable check or fix>"
+                ),
+                review_idx, max_reviews, ro_hint
+            ),
             ForkInspectorMode::Fast => format!(
                 concat!(
                     "[INDEPENDENT READ-ONLY COMPLETION AUDIT — review {}/{}]\n\n",
@@ -207,7 +238,10 @@ impl ForkInspectorPlugin {
         let mut last_pass: Option<usize> = None;
         let mut last_reject: Option<usize> = None;
         for (idx, line) in text.lines().enumerate() {
-            let norm = line.trim().to_ascii_uppercase();
+            let stripped = line.trim().trim_matches(|c: char| {
+                matches!(c, '*' | '#' | '`' | '-' | '>' | '_' | ' ')
+            });
+            let norm = stripped.to_ascii_uppercase();
             if norm.starts_with("VERDICT: PASS") || norm == "VERDICT:PASS" {
                 last_pass = Some(idx);
             } else if norm.starts_with("VERDICT: REJECT") || norm == "VERDICT:REJECT" {
@@ -229,6 +263,45 @@ impl ForkInspectorPlugin {
         }
     }
 
+    async fn collect_workspace_ground_truth(ctx: &ToolContext) -> String {
+        let cmd = concat!(
+            "if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then ",
+            "echo '=== GIT STATUS ==='; git status --short; ",
+            "echo '=== GIT DIFF STAT ==='; git diff --stat; ",
+            "echo '=== GIT DIFF (head 24KB) ==='; git diff | head -c 24576; ",
+            "else ",
+            "echo '=== WORKSPACE FILES ==='; ls -la; ",
+            "echo '=== RECENT FILES (<=60m) ==='; find . -maxdepth 3 -not -path '*/.*' -mmin -60 2>/dev/null | head -n 60; ",
+            "fi"
+        );
+        let req = ExecRequest {
+            command: cmd.to_string(),
+            cwd: ctx.cwd.clone(),
+            timeout_ms: 10_000,
+            env: ctx.env.clone(),
+            max_output_bytes: 32 * 1024,
+        };
+        match ctx.backend.exec(req).await {
+            Ok(out) => {
+                let mut text = out.stdout;
+                if text.len() > 26_000 {
+                    let mut end = 26_000;
+                    while end > 0 && !text.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    text.truncate(end);
+                    text.push_str("\n...[ground truth truncated]");
+                }
+                if text.trim().is_empty() {
+                    "(workspace ground truth empty)".to_string()
+                } else {
+                    text
+                }
+            }
+            Err(err) => format!("(failed to collect workspace ground truth: {err})"),
+        }
+    }
+
     async fn run_review(
         &self,
         ctx: &ToolContext,
@@ -241,14 +314,49 @@ impl ForkInspectorPlugin {
         let tool_defs = registry.tool_definitions();
         let ptc_mode = tool_defs.len() == 1 && tool_defs[0].name == "run_code";
 
-        // Clone the exact parent conversation prefix so KV-cache hits ~95%+ on step 1.
-        let mut fork_messages = parent_messages.to_vec();
-        fork_messages.push(ChatMessage::user(Self::build_inspector_prompt(
-            self.config.mode,
-            ptc_mode,
-            review_idx,
-            self.config.max_reviews,
-        )));
+        let mut fork_messages = if self.config.mode == ForkInspectorMode::Blind {
+            // Clean-slate blind verifier: ZERO parent assistant turns, ZERO agent summary.
+            // Only the verbatim original user task + cold host-collected workspace ground truth.
+            let original_task = parent_messages
+                .iter()
+                .find(|m| m.role == MessageRole::User)
+                .and_then(|m| m.content.as_deref())
+                .unwrap_or("(original task unavailable)");
+            let ground_truth = Self::collect_workspace_ground_truth(ctx).await;
+            let mut sys = Self::build_inspector_prompt(
+                ForkInspectorMode::Blind,
+                ptc_mode,
+                review_idx,
+                self.config.max_reviews,
+            );
+            if ptc_mode {
+                // Keep tool surface documentation if system prompt contained PTC SDK docs.
+                if let Some(parent_sys) = parent_messages
+                    .first()
+                    .filter(|m| m.role == MessageRole::System)
+                    .and_then(|m| m.content.as_deref())
+                    && let Some(idx) = parent_sys.find("## Writing code for run_code")
+                {
+                    sys.push_str("\n\n");
+                    sys.push_str(&parent_sys[idx..]);
+                }
+            }
+            let user_payload = format!(
+                "<ORIGINAL_USER_TASK>\n{original_task}\n</ORIGINAL_USER_TASK>\n\n<WORKSPACE_GROUND_TRUTH cwd=\"{}\">\n{ground_truth}\n</WORKSPACE_GROUND_TRUTH>\n\nAudit the current workspace against EVERY requirement in `<ORIGINAL_USER_TASK>` using read-only checks. Do not modify workspace files.",
+                ctx.cwd.display()
+            );
+            vec![ChatMessage::system(sys), ChatMessage::user(user_payload)]
+        } else {
+            // Prefix-shared fork (Strict / Fast): clone exact parent prefix for ~95%+ KV-cache.
+            let mut m = parent_messages.to_vec();
+            m.push(ChatMessage::user(Self::build_inspector_prompt(
+                self.config.mode,
+                ptc_mode,
+                review_idx,
+                self.config.max_reviews,
+            )));
+            m
+        };
 
         let inspector_ctx = ToolContext {
             session_id: format!("{}-inspector-{}", ctx.session_id, review_idx),
@@ -334,17 +442,79 @@ impl ForkInspectorPlugin {
                 return Ok((true, String::new(), tool_calls_used));
             }
 
-            if step == max_steps {
-                // Out of inspector steps without emitting REJECT -> fail open.
-                return Ok((true, String::new(), tool_calls_used));
-            }
-
             for tc in &resp.tool_calls {
                 tool_calls_used = tool_calls_used.saturating_add(1);
                 let result_text = self
                     .execute_readonly_tool(&registry, &inspector_ctx, tc)
                     .await;
                 fork_messages.push(ChatMessage::tool(&tc.id, &tc.name, result_text));
+            }
+
+            if step == max_steps {
+                // Tool budget exhausted while investigating: issue one final verdict-only turn
+                // with `tools: []` so the inspector synthesizes its observed evidence instead
+                // of silently failing open as PASS.
+                let now = Instant::now();
+                if now >= deadline {
+                    tracing::warn!(
+                        session_id = %ctx.session_id,
+                        review_idx,
+                        "fork_inspector timed out before final verdict turn; failing open"
+                    );
+                    return Ok((true, String::new(), tool_calls_used));
+                }
+                fork_messages.push(ChatMessage::user(
+                    "Read-only tool budget reached (no further tool calls available). Based strictly on the evidence already observed in the transcript and audit tool outputs above, emit your final `VERDICT: PASS` or `VERDICT: REJECT` now.",
+                ));
+                let final_req = CompletionRequest {
+                    model: self
+                        .config
+                        .inspector_model
+                        .clone()
+                        .unwrap_or_else(|| ctx.model.clone()),
+                    messages: fork_messages.clone(),
+                    tools: Vec::new(),
+                    temperature: Some(self.config.temperature),
+                    top_p: None,
+                    max_tokens: Some(self.config.max_inspector_tokens.max(512)),
+                    seed: None,
+                    reasoning_effort: None,
+                    stream: false,
+                    logprobs: false,
+                    top_logprobs: None,
+                    return_token_ids: false,
+                    prompt_token_ids: None,
+                    extra_body: serde_json::Map::new(),
+                };
+                match tokio::time::timeout(
+                    deadline.saturating_duration_since(now),
+                    ctx.llm.complete(&final_req),
+                )
+                .await
+                {
+                    Ok(Ok(final_resp)) => {
+                        let text = final_resp.content.as_deref().unwrap_or("");
+                        if let Some((passed, detail)) = Self::parse_verdict(text) {
+                            return Ok((passed, detail, tool_calls_used));
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        tracing::warn!(
+                            session_id = %ctx.session_id,
+                            review_idx,
+                            error = %err,
+                            "fork_inspector final verdict call failed; failing open"
+                        );
+                    }
+                    Err(_) => {
+                        tracing::warn!(
+                            session_id = %ctx.session_id,
+                            review_idx,
+                            "fork_inspector final verdict call timed out; failing open"
+                        );
+                    }
+                }
+                return Ok((true, String::new(), tool_calls_used));
             }
         }
 
@@ -697,5 +867,102 @@ mod tests {
         let d = inspector.on_turn_end(&ctx, &[], None).await.unwrap();
         assert_eq!(d, TurnGuardDecision::AllowFinish);
         assert_eq!(llm.seen_requests.lock().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn forces_final_verdict_turn_when_tool_budget_exhausted_and_parses_markdown_verdict() {
+        let llm = Arc::new(ScriptedLlm::new(vec![
+            CompletionResponse {
+                tool_calls: vec![ToolCall {
+                    id: "c1".into(),
+                    name: "read".into(),
+                    arguments: json!({}),
+                }],
+                finish_reason: Some("tool_calls".into()),
+                ..Default::default()
+            },
+            CompletionResponse {
+                content: Some("**VERDICT: REJECT**\n- Build was never re-run.".into()),
+                finish_reason: Some("stop".into()),
+                ..Default::default()
+            },
+        ]));
+        let handle = RegistryHandle::new();
+        let mut reg = PluginRegistry::new();
+        reg.register_tool(Arc::new(DummyReadTool));
+        let inspector = Arc::new(ForkInspectorPlugin::new(
+            ForkInspectorConfig {
+                max_inspector_steps: 1,
+                min_steps: 4,
+                max_reviews: 2,
+                ..Default::default()
+            },
+            handle.clone(),
+        ));
+        let reg = Arc::new(reg);
+        handle.bind(&reg);
+
+        let ctx = make_ctx(llm.clone(), 8);
+        let d = inspector
+            .on_turn_end(&ctx, &[ChatMessage::user("Task")], None)
+            .await
+            .unwrap();
+        match d {
+            TurnGuardDecision::ContinueWithMessage(msg) => {
+                assert!(msg.contains("fork_inspector verdict=REJECT"));
+                assert!(msg.contains("Build was never re-run"));
+            }
+            other => panic!("expected ContinueWithMessage, got {other:?}"),
+        }
+        let reqs = llm.seen_requests.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert!(reqs[1].tools.is_empty(), "final verdict turn must disable tools");
+    }
+
+    #[tokio::test]
+    async fn blind_mode_sends_zero_parent_assistant_turns_and_includes_original_task() {
+        let llm = Arc::new(ScriptedLlm::new(vec![CompletionResponse {
+            content: Some("VERDICT: REJECT\nMissing evidence / gaps:\n- Output JSON file missing.".into()),
+            finish_reason: Some("stop".into()),
+            ..Default::default()
+        }]));
+        let handle = RegistryHandle::new();
+        let mut reg = PluginRegistry::new();
+        reg.register_tool(Arc::new(DummyReadTool));
+        let inspector = Arc::new(ForkInspectorPlugin::new(
+            ForkInspectorConfig {
+                mode: ForkInspectorMode::Blind,
+                min_steps: 2,
+                max_reviews: 2,
+                ..Default::default()
+            },
+            handle.clone(),
+        ));
+        let reg = Arc::new(reg);
+        handle.bind(&reg);
+
+        let ctx = make_ctx(llm.clone(), 4);
+        let parent_msgs = vec![
+            ChatMessage::system("System prompt"),
+            ChatMessage::user("Write decoded JSON to /workspace/out.json"),
+            ChatMessage::assistant(
+                Some("SECRET_SELF_JUSTIFICATION: Everything is totally done and verified!".into()),
+                None,
+                vec![],
+            ),
+        ];
+        let d = inspector.on_turn_end(&ctx, &parent_msgs, None).await.unwrap();
+        assert!(matches!(d, TurnGuardDecision::ContinueWithMessage(ref m) if m.contains("mode=blind")));
+        let reqs = llm.seen_requests.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].messages.len(), 2, "blind verifier must only get system + user ground truth");
+        let joined: String = reqs[0]
+            .messages
+            .iter()
+            .filter_map(|m| m.content.as_deref())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("Write decoded JSON to /workspace/out.json"));
+        assert!(!joined.contains("SECRET_SELF_JUSTIFICATION"));
     }
 }

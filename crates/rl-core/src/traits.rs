@@ -79,6 +79,8 @@ pub struct StepUsageContext {
     pub steps_taken: u32,
     /// Hard maximum step budget for this rollout.
     pub max_steps: u32,
+    /// Hard maximum cumulative token budget for this rollout (`0` if unbounded).
+    pub max_total_tokens: u64,
 }
 
 /// Hook invoked before each LLM step (can compact/prune messages, inject nudges, or early-stop).

@@ -8,6 +8,7 @@
 
 pub mod admission;
 pub mod code_structure;
+pub mod dirty_edit_guard;
 pub mod handoff;
 pub mod spill_compact;
 pub mod subagent;
@@ -25,6 +26,7 @@ use crate::sol_pi::EconomicCompactionController;
 
 pub use admission::{AdmissionConfig, AdmissionPlugin};
 pub use code_structure::{CodeStructureTool, CodeSymbol};
+pub use dirty_edit_guard::{DirtyEditGuardConfig, DirtyEditGuardPlugin};
 pub use handoff::{
     CompactionConfig, CompactionPlugin, HandoffConfig, HandoffMode, HandoffPlugin, TodoProvider,
 };
@@ -54,6 +56,8 @@ pub struct TierAConfig {
     pub enable_code_structure: bool,
     pub enable_subagent: bool,
     pub subagent: SubagentConfig,
+    pub enable_dirty_edit_guard: bool,
+    pub dirty_edit_guard: DirtyEditGuardConfig,
 }
 
 impl Default for TierAConfig {
@@ -72,6 +76,8 @@ impl Default for TierAConfig {
             enable_code_structure: true,
             enable_subagent: true,
             subagent: SubagentConfig::default(),
+            enable_dirty_edit_guard: false,
+            dirty_edit_guard: DirtyEditGuardConfig::default(),
         }
     }
 }
@@ -129,5 +135,12 @@ pub fn register_tier_a_with_economic_gate(
         registry.register_tool(Arc::new(WaitAgentTool::new(manager.clone())));
         registry.register_tool(Arc::new(ListAgentsTool::new(manager.clone())));
         registry.register_turn_guard(Arc::new(SubagentTurnGuard::new(manager)));
+    }
+
+    if cfg.enable_dirty_edit_guard {
+        let guard = Arc::new(DirtyEditGuardPlugin::new(cfg.dirty_edit_guard));
+        registry.register_pre_tool(guard.clone());
+        registry.register_post_tool(guard.clone());
+        registry.register_turn_guard(guard);
     }
 }

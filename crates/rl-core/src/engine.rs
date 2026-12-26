@@ -444,6 +444,7 @@ impl AgentRunner {
                 context_window: config.context_window,
                 steps_taken,
                 max_steps: config.budget.max_steps,
+                max_total_tokens: config.budget.max_total_tokens,
             };
 
             // Pre-step hooks (observation-pack, micro-compact, economic compaction, thrash-guard, etc.)
