@@ -17,5 +17,11 @@ pub use sol_pi::{
     ObservationPackStore, RL_CONSTITUTION_TEXT, SolPiConfig, SolPiHandles, VerifyEditsPlugin,
     register_sol_pi, register_sol_pi_with_jobs, render_constitution,
 };
-pub use tier_a::{TierAConfig, register_tier_a, register_tier_a_with_economic_gate};
-pub use tier_b::{TierBConfig, TierBHandles, register_tier_b};
+pub use tier_a::{
+    CompactionConfig, CompactionPlugin, HandoffConfig, HandoffMode, HandoffPlugin, TierAConfig,
+    register_tier_a, register_tier_a_with_economic_gate,
+};
+pub use tier_b::{
+    ForkInspectorConfig, ForkInspectorMode, ForkInspectorPlugin, PtcLang, PtcMode, TierBConfig,
+    TierBHandles, register_tier_b,
+};

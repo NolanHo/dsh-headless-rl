@@ -2,16 +2,19 @@
 //! - [`admission`]: shell command safety & sleep/loop admission guardrails
 //! - [`thrash_guard`]: repetitive-call & consecutive-error loop breaker
 //! - [`spill_compact`]: large tool-output spill-to-file & sliding-window micro-compaction
-//! - [`compaction`]: LLM-driven context compaction with deterministic fallback
+//! - [`handoff`]: structured Agent Handoff Brief rollover (replaces lossy compaction)
 //! - [`code_structure`]: native Rust `tree-sitter` AST outline & symbol tool
 //! - [`subagent`]: lightweight in-process async subagent delegation & turn guard
 
 pub mod admission;
 pub mod code_structure;
-pub mod compaction;
+pub mod handoff;
 pub mod spill_compact;
 pub mod subagent;
 pub mod thrash_guard;
+
+/// Backward-compatible module re-export pointing to [`handoff`].
+pub use handoff as compaction;
 
 use std::sync::Arc;
 
@@ -22,7 +25,9 @@ use crate::sol_pi::EconomicCompactionController;
 
 pub use admission::{AdmissionConfig, AdmissionPlugin};
 pub use code_structure::{CodeStructureTool, CodeSymbol};
-pub use compaction::{CompactionConfig, CompactionPlugin, TodoProvider};
+pub use handoff::{
+    CompactionConfig, CompactionPlugin, HandoffConfig, HandoffMode, HandoffPlugin, TodoProvider,
+};
 pub use spill_compact::{
     MicroCompactConfig, MicroCompactPlugin, SpillPolicyConfig, SpillPolicyPlugin,
 };

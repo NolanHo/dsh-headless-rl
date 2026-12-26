@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+embedded-v8 = ["rl-plugins/embedded-v8"]
+
 [[bin]]
 name = "dsh-rl"
 path = "src/main.rs"

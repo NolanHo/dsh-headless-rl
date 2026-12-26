@@ -9,7 +9,6 @@
 //! the tool result is returned to Python.
 
 use std::collections::HashMap;
-use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex as StdMutex};
@@ -21,19 +20,12 @@ use rl_core::{PromptSection, RegistryHandle, Tool, ToolContext};
 use rl_protocol::{ToolCall, ToolDefinition, ToolResult};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex;
 
 const FRAME_PREFIX: &str = "__DSH_PTC_JSON__:";
 const STDERR_CAPTURE_LIMIT: usize = 4096;
-
-#[cfg(dsh_rl_embedded_python)]
-const EMBEDDED_PYTHON_TAR_ZST: Option<&[u8]> =
-    Some(include_bytes!(env!("DSH_RL_EMBED_PYTHON_PATH")));
-#[cfg(not(dsh_rl_embedded_python))]
-const EMBEDDED_PYTHON_TAR_ZST: Option<&[u8]> = None;
 
 /// Persistent Python REPL worker script communicating over framed JSON lines on real stdin/stdout.
 const PTC_WORKER_SCRIPT: &str = r#"
@@ -449,94 +441,11 @@ fn verify_python3_executable(bin: &Path, python_home: Option<&Path>) -> bool {
     combined.contains("Python 3.")
 }
 
-/// Extract a zstd-compressed standalone Python tar archive (`py/bin/python3...`) into a
-/// content-addressed cache directory under `cache_root` (concurrency-safe atomic rename).
-pub fn extract_python_archive(archive_bytes: &[u8], cache_root: &Path) -> Result<ResolvedPython> {
-    let mut hasher = Sha256::new();
-    hasher.update(archive_bytes);
-    let digest = format!("{:x}", hasher.finalize());
-    let short_hash = &digest[..12];
-
-    let target_root = cache_root.join(format!("dsh-rl-embedded-python-{short_hash}"));
-    let home_dir = target_root.join("py");
-    let py_bin = find_extracted_python_bin(&home_dir);
-    if let Some(existing) = py_bin
-        && verify_python3_executable(&existing, Some(&home_dir))
-    {
-        return Ok(ResolvedPython {
-            bin: existing.to_string_lossy().into_owned(),
-            python_home: Some(home_dir),
-            source: "embedded_cached",
-        });
-    }
-
-    std::fs::create_dir_all(cache_root)
-        .with_context(|| format!("failed to create PTC python cache root {:?}", cache_root))?;
-    let staging = cache_root.join(format!(
-        "dsh-rl-embedded-python-{short_hash}.tmp-{}-{}",
-        std::process::id(),
-        uuid::Uuid::new_v4().simple()
-    ));
-    std::fs::create_dir_all(&staging)
-        .with_context(|| format!("failed to create PTC python staging dir {:?}", staging))?;
-
-    let unpack_res = (|| -> Result<()> {
-        let decoder = zstd::stream::read::Decoder::new(Cursor::new(archive_bytes))
-            .context("failed to initialize zstd decoder for embedded python archive")?;
-        let mut archive = tar::Archive::new(decoder);
-        archive
-            .unpack(&staging)
-            .context("failed to unpack embedded python tar archive")?;
-        Ok(())
-    })();
-    if let Err(err) = unpack_res {
-        let _ = std::fs::remove_dir_all(&staging);
-        return Err(err);
-    }
-
-    // Atomically move staging into place (another concurrent session may win the race).
-    if std::fs::rename(&staging, &target_root).is_err() {
-        let _ = std::fs::remove_dir_all(&staging);
-    }
-
-    let extracted_bin = find_extracted_python_bin(&home_dir).ok_or_else(|| {
-        anyhow::anyhow!(
-            "embedded python archive extracted to {:?} but bin/python3 was not found",
-            home_dir
-        )
-    })?;
-    if !verify_python3_executable(&extracted_bin, Some(&home_dir)) {
-        bail!(
-            "extracted embedded python binary {:?} failed `--version` check",
-            extracted_bin
-        );
-    }
-    Ok(ResolvedPython {
-        bin: extracted_bin.to_string_lossy().into_owned(),
-        python_home: Some(home_dir),
-        source: "embedded_extracted",
-    })
-}
-
-fn find_extracted_python_bin(home_dir: &Path) -> Option<PathBuf> {
-    for rel in ["bin/python3", "bin/python3.12", "bin/python"] {
-        let p = home_dir.join(rel);
-        if p.exists() {
-            return Some(p);
-        }
-    }
-    None
-}
-
-/// Resolve a working Python 3 interpreter for PTC without ever silently faking Standard mode.
+/// Resolve a working system/container Python 3 interpreter for Python PTC.
 ///
-/// Resolution priority:
-/// 1. System/container Python 3 (`configured` and standard paths) so container packages (`numpy`,
-///    `pytest`, project venvs) remain directly importable with zero extraction cost.
-/// 2. Compile-time embedded static musl CPython 3.12 (`DSH_RL_EMBED_PYTHON_ARCHIVE`) extracted
-///    once to a content-addressed temp cache — works 100% offline in minimal/scratch containers.
-/// 3. External standalone archive at `DSH_RL_PYTHON_ARCHIVE` or `<exe_dir>/python-standalone.tar.zst`.
-pub fn ensure_python_bin(configured: &str, cache_root: Option<&Path>) -> Result<ResolvedPython> {
+/// Fails loud rather than silently faking Standard mode if Python 3 is missing.
+/// For zero-dependency offline containers, use `--ptc-lang ts` built with `--features embedded-v8`.
+pub fn ensure_python_bin(configured: &str, _cache_root: Option<&Path>) -> Result<ResolvedPython> {
     if let Some(sys_bin) = resolve_python_bin(configured) {
         return Ok(ResolvedPython {
             bin: sys_bin,
@@ -545,38 +454,9 @@ pub fn ensure_python_bin(configured: &str, cache_root: Option<&Path>) -> Result<
         });
     }
 
-    let cache = cache_root
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-
-    if let Some(bytes) = EMBEDDED_PYTHON_TAR_ZST {
-        return extract_python_archive(bytes, &cache);
-    }
-
-    let mut archive_candidates: Vec<PathBuf> = Vec::new();
-    if let Ok(env_archive) = std::env::var("DSH_RL_PYTHON_ARCHIVE")
-        && !env_archive.trim().is_empty()
-    {
-        archive_candidates.push(PathBuf::from(env_archive.trim()));
-    }
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        archive_candidates.push(dir.join("python-standalone.tar.zst"));
-        archive_candidates.push(dir.join("python-3.12-static-musl.tar.zst"));
-    }
-    for cand in archive_candidates {
-        if cand.is_file() {
-            let bytes = std::fs::read(&cand)
-                .with_context(|| format!("failed to read standalone python archive {:?}", cand))?;
-            return extract_python_archive(&bytes, &cache);
-        }
-    }
-
     bail!(
-        "PTC requires Python 3, but {:?} was not found in the container and this `dsh-rl` binary \
-         has no embedded standalone Python runtime. Build with `DSH_RL_EMBED_PYTHON_ARCHIVE=...` \
-         (see `scripts/fetch-embedded-python.sh`) or place `python-standalone.tar.zst` beside `dsh-rl`.",
+        "Python PTC requires Python 3, but {:?} was not found in the container. \
+         Install python3 in the container or use `--ptc-lang ts` with `--features embedded-v8`.",
         configured
     )
 }

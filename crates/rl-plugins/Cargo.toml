@@ -4,9 +4,27 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+embedded-v8 = [
+    "dep:v8",
+    "dep:oxc_allocator",
+    "dep:oxc_parser",
+    "dep:oxc_span",
+    "dep:oxc_semantic",
+    "dep:oxc_transformer",
+    "dep:oxc_codegen",
+]
+
 [dependencies]
 anyhow.workspace = true
 async-trait.workspace = true
+oxc_allocator = { workspace = true, optional = true }
+oxc_codegen = { workspace = true, optional = true }
+oxc_parser = { workspace = true, optional = true }
+oxc_semantic = { workspace = true, optional = true }
+oxc_span = { workspace = true, optional = true }
+oxc_transformer = { workspace = true, optional = true }
 regex.workspace = true
 reqwest.workspace = true
 rl-core.workspace = true
@@ -28,6 +46,7 @@ tree-sitter-python.workspace = true
 tree-sitter-rust.workspace = true
 tree-sitter-typescript.workspace = true
 uuid.workspace = true
+v8 = { workspace = true, optional = true }
 zstd.workspace = true
 
 [dev-dependencies]

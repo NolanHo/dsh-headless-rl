@@ -50,6 +50,13 @@ tree-sitter-typescript = "0.23"
 uuid = { version = "1.12", features = ["v4"] }
 zstd = "0.13"
 tempfile = "3.15"
+v8 = "158.1.0"
+oxc_allocator = "=0.152.0"
+oxc_parser = "=0.152.0"
+oxc_span = "=0.152.0"
+oxc_semantic = "=0.152.0"
+oxc_transformer = "=0.152.0"
+oxc_codegen = "=0.152.0"
 
 rl-protocol = { path = "crates/rl-protocol" }
 rl-sandbox = { path = "crates/rl-sandbox" }

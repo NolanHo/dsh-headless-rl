@@ -26,6 +26,8 @@ pub enum ConstitutionProfile {
     Kagari,
     /// Mode-agnostic 7-section `kagari` persistence & evidence-honesty core adapted for Pure-PTC (`kagari-ptc`).
     KagariPtc,
+    /// Failure-driven domain-agnostic abstract engineering principles mined from empirical rollout failures (`failure-abstract`, ~1 KiB).
+    FailureAbstract,
     /// Ultra-concise 5-bullet core engineering discipline (`minimal`, ~500 B).
     Minimal,
 }
@@ -37,9 +39,10 @@ impl ConstitutionProfile {
             "ptc" | "pure_ptc" | "pure-ptc" => Ok(Self::Ptc),
             "kagari" | "prod" | "production" | "full" => Ok(Self::Kagari),
             "kagari_ptc" | "kagari-ptc" => Ok(Self::KagariPtc),
+            "failure_abstract" | "failure-abstract" | "abstract" => Ok(Self::FailureAbstract),
             "minimal" | "min" | "short" => Ok(Self::Minimal),
             other => bail!(
-                "unknown constitution profile {:?}; valid profiles: rl, ptc, kagari, kagari-ptc, minimal",
+                "unknown constitution profile {:?}; valid profiles: rl, ptc, kagari, kagari-ptc, failure-abstract, minimal",
                 other
             ),
         }
@@ -51,6 +54,7 @@ impl ConstitutionProfile {
             Self::Ptc => "ptc",
             Self::Kagari => "kagari",
             Self::KagariPtc => "kagari-ptc",
+            Self::FailureAbstract => "failure-abstract",
             Self::Minimal => "minimal",
         }
     }
@@ -309,6 +313,39 @@ const SELF_GOAL_PTC_SECTION: &str = concat!(
     "- Only call `tools.goal(action=\"complete\", summary=\"...\")` after running and observing passing verification commands for every criterion, citing the actual observed results."
 );
 
+const FAILURE_ABSTRACT_HEADER: &str = "# Engineering verification principles";
+
+/// Domain-agnostic abstract principles synthesized purely from recurring autonomous-agent
+/// failure modes (premature smoke-only stops, missed edge/invariant/artifact requirements,
+/// shared-helper regressions, unrealistic microbenchmarks, and unbounded exploration spirals).
+/// Contains zero repository-, framework-, tool-, or benchmark-specific instructions.
+const FAILURE_ABSTRACT_SECTIONS: &[(&str, &str)] = &[
+    (
+        "end_to_end_evidence",
+        concat!(
+            "## End-to-end verification\n\n",
+            "- Treat syntax checks and self-authored toy checks as preliminary only; after your final edit, run the project's actual build and relevant automated verification.\n",
+            "- Confirm that every required output file or side effect is actually persisted on disk at the exact expected path before concluding."
+        ),
+    ),
+    (
+        "invariants_and_callers",
+        concat!(
+            "## Spec boundaries & caller preservation\n\n",
+            "- Verify global invariants, error/warning paths, and exact output boundaries against the task specification — not merely individual happy-path items.\n",
+            "- When modifying shared helpers, verify existing callers remain intact; never weaken, skip, or alter existing tests or assertions to force a pass."
+        ),
+    ),
+    (
+        "realistic_convergence",
+        concat!(
+            "## Realistic validation & convergence\n\n",
+            "- For optimization or algorithmic tasks, validate exact equivalence and measure against realistic acceptance workloads rather than tiny synthetic inputs.\n",
+            "- Avoid unbounded exploration spirals: state a concrete hypothesis, test it with a bounded check, and pivot cleanly when evidence refutes it."
+        ),
+    ),
+];
+
 const MINIMAL_HEADER: &str = "# Engineering principles";
 
 const MINIMAL_SECTIONS: &[(&str, &str)] = &[
@@ -364,6 +401,7 @@ pub fn render_constitution(cfg: &ConstitutionConfig) -> Option<String> {
         ConstitutionProfile::Ptc => (PTC_HEADER, PTC_SECTIONS),
         ConstitutionProfile::Kagari => (KAGARI_HEADER, KAGARI_SECTIONS),
         ConstitutionProfile::KagariPtc => (KAGARI_PTC_HEADER, KAGARI_PTC_SECTIONS),
+        ConstitutionProfile::FailureAbstract => (FAILURE_ABSTRACT_HEADER, FAILURE_ABSTRACT_SECTIONS),
         ConstitutionProfile::Minimal => (MINIMAL_HEADER, MINIMAL_SECTIONS),
     };
     let mut active: Vec<&str> = sections

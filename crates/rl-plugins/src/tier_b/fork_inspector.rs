@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use async_trait::async_trait;
 use rl_core::{
     PreToolDecision, PreToolHook, RegistryHandle, ToolContext, TurnGuard, TurnGuardDecision,
@@ -37,18 +37,56 @@ const MUTATING_TOOLS: &[&str] = &[
     "job_kill",
 ];
 
+/// Critic strictness mode for [`ForkInspectorPlugin`] ablations.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ForkInspectorMode {
+    /// Adversarial read-only verifier: distrusts unverified claims and requires at least one
+    /// concrete read-only check unless verbatim post-final-edit full verification is visible.
+    #[default]
+    Strict,
+    /// Ultra-conservative 0-tool fast-path verifier (Wave 7 `W7d` baseline for A/B ablation).
+    Fast,
+}
+
+impl ForkInspectorMode {
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "strict" | "adversarial" | "active" => Ok(Self::Strict),
+            "fast" | "lenient" | "zero-tool" => Ok(Self::Fast),
+            other => bail!(
+                "unknown fork-inspector mode {:?}; expected `strict` or `fast`",
+                other
+            ),
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Strict => "strict",
+            Self::Fast => "fast",
+        }
+    }
+}
+
 /// Configuration for [`ForkInspectorPlugin`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ForkInspectorConfig {
+    /// Critic strictness (`strict` adversarial audit vs `fast` 0-tool fast-path).
+    pub mode: ForkInspectorMode,
     /// Maximum number of `REJECT` continuation reviews per session (default: `2`).
     pub max_reviews: u32,
-    /// Skip inspection on very short tasks (`ctx.step < min_steps`) to avoid hurting short tasks (default: `6`).
+    /// Skip inspection on very short tasks (`ctx.step < min_steps`) to avoid hurting short tasks (default: `4`).
     pub min_steps: u32,
     /// Maximum LLM steps granted to one forked inspector review (default: `4`, i.e., at most 3 read-only checks + verdict).
     pub max_inspector_steps: u32,
-    /// Maximum output tokens per inspector LLM call (default: `4096`).
+    /// Maximum output tokens per inspector LLM call (default: `8192` so thinking models never truncate verdicts).
     pub max_inspector_tokens: u32,
+    /// Sampling temperature for the forked inspector call (default: `0.0`).
+    pub temperature: f32,
+    /// Optional model override for heterogeneous critic reviews (`None` = prefix-shared same model).
+    pub inspector_model: Option<String>,
     /// Wall-clock timeout in milliseconds for one forked inspector review (default: `90_000`).
     pub timeout_ms: u64,
 }
@@ -56,10 +94,13 @@ pub struct ForkInspectorConfig {
 impl Default for ForkInspectorConfig {
     fn default() -> Self {
         Self {
+            mode: ForkInspectorMode::Strict,
             max_reviews: 2,
-            min_steps: 6,
+            min_steps: 4,
             max_inspector_steps: 4,
-            max_inspector_tokens: 4096,
+            max_inspector_tokens: 8192,
+            temperature: 0.0,
+            inspector_model: None,
             timeout_ms: 90_000,
         }
     }
@@ -99,32 +140,67 @@ impl ForkInspectorPlugin {
             .unwrap_or_default()
     }
 
-    fn build_inspector_prompt(ptc_mode: bool, review_idx: u32, max_reviews: u32) -> String {
+    fn build_inspector_prompt(
+        mode: ForkInspectorMode,
+        ptc_mode: bool,
+        review_idx: u32,
+        max_reviews: u32,
+    ) -> String {
         let ro_hint = if ptc_mode {
-            "If verification is genuinely missing, use `run_code` strictly for READ-ONLY inspection (e.g., `git status`, `git diff`, reading specific lines, or running one targeted read-only test/check). NEVER modify, create, or delete workspace files."
+            "Use `run_code` strictly for READ-ONLY inspection (e.g., `git status --short`, `git diff`, reading modified files/output artifacts, or running 1-2 targeted read-only verification/edge-case checks). NEVER modify, create, or delete workspace files."
         } else {
-            "If verification is genuinely missing, use strictly READ-ONLY inspection (`read`, `grep`, `glob`, or read-only `bash` checks like `git status`/`git diff`/one targeted test). NEVER modify, create, or delete workspace files."
+            "Use strictly READ-ONLY inspection (`read`, `grep`, `glob`, or read-only `bash` checks like `git status --short`, `git diff`, checking required output files, or running 1-2 targeted tests). NEVER modify, create, or delete workspace files."
         };
-        format!(
-            concat!(
-                "[INDEPENDENT READ-ONLY COMPLETION AUDIT — review {}/{}]\n\n",
-                "You are an independent read-only verifier auditing whether the assistant above has genuinely satisfied EVERY requirement of the original user task before exiting.\n\n",
-                "Minimize verification cost:\n",
-                "1. FAST PATH (0 tool calls): First check the transcript already in your context. If the assistant ran the relevant build/test/benchmark suite AFTER its last code edit, observed clean passing output, and satisfied all explicit constraints and edge cases, immediately reply with `VERDICT: PASS` and a 1-line summary — do NOT re-run tests that already passed.\n",
-                "2. TARGETED CHECK (at most 1-3 quick read-only calls): {}\n",
-                "3. REJECT ONLY FOR CONCRETE GAPS: Reject only when (a) a real requirement/edge case from the prompt is unimplemented or contradicted, (b) code was edited after the last passing verification, (c) a claimed test/build/benchmark was never actually observed passing, (d) existing tests/assertions were weakened, or (e) temporary artifacts or broken state remain. Do NOT reject for style nitpicks or speculative refactoring.\n\n",
-                "End your final response with EXACTLY one of:\n",
-                "VERDICT: PASS\n",
-                "Summary: <1-line verified basis>\n\n",
-                "OR:\n",
-                "VERDICT: REJECT\n",
-                "Missing evidence / gaps:\n",
-                "- <concrete gap 1>\n",
-                "Next verification or fix:\n",
-                "- <specific actionable check or fix>"
+        match mode {
+            ForkInspectorMode::Fast => format!(
+                concat!(
+                    "[INDEPENDENT READ-ONLY COMPLETION AUDIT — review {}/{}]\n\n",
+                    "You are an independent read-only verifier auditing whether the assistant above has genuinely satisfied EVERY requirement of the original user task before exiting.\n\n",
+                    "Minimize verification cost:\n",
+                    "1. FAST PATH (0 tool calls): First check the transcript already in your context. If the assistant ran the relevant build/test/benchmark suite AFTER its last code edit, observed clean passing output, and satisfied all explicit constraints and edge cases, immediately reply with `VERDICT: PASS` and a 1-line summary — do NOT re-run tests that already passed.\n",
+                    "2. TARGETED CHECK (at most 1-3 quick read-only calls): {}\n",
+                    "3. REJECT ONLY FOR CONCRETE GAPS: Reject only when (a) a real requirement/edge case from the prompt is unimplemented or contradicted, (b) code was edited after the last passing verification, (c) a claimed test/build/benchmark was never actually observed passing, (d) existing tests/assertions were weakened, or (e) temporary artifacts or broken state remain. Do NOT reject for style nitpicks or speculative refactoring.\n\n",
+                    "End your final response with EXACTLY one of:\n",
+                    "VERDICT: PASS\n",
+                    "Summary: <1-line verified basis>\n\n",
+                    "OR:\n",
+                    "VERDICT: REJECT\n",
+                    "Missing evidence / gaps:\n",
+                    "- <concrete gap 1>\n",
+                    "Next verification or fix:\n",
+                    "- <specific actionable check or fix>"
+                ),
+                review_idx, max_reviews, ro_hint
             ),
-            review_idx, max_reviews, ro_hint
-        )
+            ForkInspectorMode::Strict => format!(
+                concat!(
+                    "[ADVERSARIAL READ-ONLY COMPLETION AUDIT — review {}/{}]\n\n",
+                    "You are an independent, skeptical senior code reviewer auditing whether the assistant above ACTUALLY solved the user's task. ",
+                    "Treat the assistant's final summary and self-authored toy checks as UNTRUSTED until backed by direct observed evidence.\n\n",
+                    "Audit Protocol:\n",
+                    "1. MANDATORY EVIDENCE CHECK: Run at least ONE focused read-only verification call (`git status --short && git diff --stat`, inspecting modified files / required persisted output files, or running 1-2 targeted automated/boundary checks) UNLESS the assistant's very last tool output ALREADY shows verbatim passing output of the full relevant build & automated verification run AFTER the final edit AND covers every explicit requirement.\n",
+                    "   {}\n",
+                    "2. AUDIT THESE 6 HIGH-FREQUENCY FAILURE MODES:\n",
+                    "   (a) Premature stop after narrow smoke/syntax check: Did the project actually rebuild/recompile and pass the real automated test suite AFTER the last edit?\n",
+                    "   (b) Missed spec/edge/invariant requirement: Are warning paths, error paths, exact output boundaries/formatting, and global structural invariants verified?\n",
+                    "   (c) Missing persisted artifact: If the task asks for specific files/artifacts on disk, do those exact files exist with valid non-empty contents right now?\n",
+                    "   (d) Broken existing callers or weakened tests: Did any edit to a shared helper break existing callers, or were any existing tests/assertions weakened, skipped, or altered?\n",
+                    "   (e) Performance/benchmark mirage: For optimization tasks, was real end-to-end speedup AND exact output equivalence measured on realistic workloads (not just a toy snippet)?\n",
+                    "   (f) Dirty workspace: Are temporary debug scripts or stray files left behind in `git status`?\n",
+                    "3. VERDICT DISCIPLINE: If you find ANY concrete gap, unverified claim, missing artifact, broken build, or untested edge case, you MUST reply `VERDICT: REJECT` with exact actionable gaps. Only reply `VERDICT: PASS` when you have direct observed evidence that every requirement is satisfied. Do NOT reject for pure style nitpicks.\n\n",
+                    "End your final response with EXACTLY one of:\n",
+                    "VERDICT: PASS\n",
+                    "Summary: <1-line directly observed verification basis>\n\n",
+                    "OR:\n",
+                    "VERDICT: REJECT\n",
+                    "Missing evidence / gaps:\n",
+                    "- <concrete gap 1>\n",
+                    "Next verification or fix:\n",
+                    "- <specific actionable check or fix>"
+                ),
+                review_idx, max_reviews, ro_hint
+            ),
+        }
     }
 
     fn parse_verdict(text: &str) -> Option<(bool, String)> {
@@ -168,6 +244,7 @@ impl ForkInspectorPlugin {
         // Clone the exact parent conversation prefix so KV-cache hits ~95%+ on step 1.
         let mut fork_messages = parent_messages.to_vec();
         fork_messages.push(ChatMessage::user(Self::build_inspector_prompt(
+            self.config.mode,
             ptc_mode,
             review_idx,
             self.config.max_reviews,
@@ -202,10 +279,14 @@ impl ForkInspectorPlugin {
             }
             let remaining = deadline.saturating_duration_since(now);
             let req = CompletionRequest {
-                model: ctx.model.clone(),
+                model: self
+                    .config
+                    .inspector_model
+                    .clone()
+                    .unwrap_or_else(|| ctx.model.clone()),
                 messages: fork_messages.clone(),
                 tools: tool_defs.clone(),
-                temperature: Some(0.0),
+                temperature: Some(self.config.temperature),
                 top_p: None,
                 max_tokens: Some(self.config.max_inspector_tokens.max(512)),
                 seed: None,
@@ -399,8 +480,12 @@ impl TurnGuard for ForkInspectorPlugin {
         }
 
         Ok(TurnGuardDecision::ContinueWithMessage(format!(
-            "[fork_inspector verdict=REJECT review={}/{} inspector_tools={}]\n{}\n\nAddress the missing verification or gaps above with real observed command output before finishing.",
-            review_idx, self.config.max_reviews, tool_calls, detail
+            "[fork_inspector verdict=REJECT mode={} review={}/{} inspector_tools={}]\n{}\n\nAddress the missing verification or gaps above with real observed command output before finishing.",
+            self.config.mode.as_str(),
+            review_idx,
+            self.config.max_reviews,
+            tool_calls,
+            detail
         )))
     }
 }

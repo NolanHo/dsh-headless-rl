@@ -123,12 +123,12 @@ pub const PLUGIN_CATALOG: &[PluginDescriptor] = &[
     },
     PluginDescriptor {
         id: "compaction",
-        aliases: &["context_compact"],
+        aliases: &["handoff", "context_compact"],
         tier: "tier_a",
         default_enabled: true,
         tools: &[],
         hooks: &["pre_step"],
-        description: "LLM-driven context summarization preserving active todos and touched files with deterministic fallback",
+        description: "Structured Agent Handoff Brief rollover (default 600K tokens; replaces lossy compaction, preserving contract, baselines, anchors, verified facts, and dead ends)",
     },
     PluginDescriptor {
         id: "code_structure",

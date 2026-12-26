@@ -23,11 +23,12 @@ use rl_core::{
     reconstruct_messages_from_events,
 };
 use rl_llm::{LlmClient, OpenAiCompatClient, OpenAiCompatClientOptions, UpstreamRetryConfig};
-use rl_plugins::tier_b::{McpServerConfig, PtcMode};
+use rl_plugins::tier_b::{ForkInspectorMode, McpServerConfig, PtcLang, PtcMode};
 use rl_plugins::{
-    ConstitutionConfig, ConstitutionProfile, EfficiencyLedger, PLUGIN_CATALOG, PluginSwitchSet,
-    SolPiConfig, TierAConfig, TierBConfig, TierBHandles, parse_plugins_config_json,
-    register_sol_pi_with_jobs, register_tier_a_with_economic_gate, register_tier_b,
+    ConstitutionConfig, ConstitutionProfile, EfficiencyLedger, HandoffMode, PLUGIN_CATALOG,
+    PluginSwitchSet, SolPiConfig, TierAConfig, TierBConfig, TierBHandles,
+    parse_plugins_config_json, register_sol_pi_with_jobs, register_tier_a_with_economic_gate,
+    register_tier_b,
 };
 use rl_protocol::{
     RolloutStopReason, StepTokenTrace, TokenUsage, VerlTrajectoryRecord, read_session_log,
@@ -137,12 +138,21 @@ struct SharedEndpointArgs {
     extra_body: Option<String>,
 
     /// Model context window limit in tokens (used by `compaction` and `economic_compact`).
-    #[arg(long, env = "DSH_RL_CONTEXT_WINDOW", default_value_t = 200_000)]
+    #[arg(long, env = "DSH_RL_CONTEXT_WINDOW", default_value_t = 750_000)]
     context_window: u64,
 
-    /// Optional explicit compaction trigger token threshold (overrides ratio of `--context-window`).
-    #[arg(long)]
-    compaction_trigger_tokens: Option<u64>,
+    /// Token threshold triggering Agent Handoff rollover (default: 600000; alias `--compaction-trigger-tokens`).
+    #[arg(
+        long = "handoff-trigger-tokens",
+        alias = "compaction-trigger-tokens",
+        env = "DSH_RL_HANDOFF_TRIGGER_TOKENS",
+        default_value_t = 600_000
+    )]
+    handoff_trigger_tokens: u64,
+
+    /// Agent Handoff prompt strategy: `structured` (7-section anti-failure-mode brief), `no-dead-ends`, or `legacy-compact`.
+    #[arg(long, env = "DSH_RL_HANDOFF_MODE", default_value = "structured")]
+    handoff_mode: String,
 
     /// Keep earlier-turn `reasoning_content` across new user turns instead of clearing it.
     #[arg(long, default_value_t = false)]
@@ -200,6 +210,10 @@ struct SharedEndpointArgs {
     #[arg(long, env = "DSH_RL_PTC_MODE", default_value = "off")]
     ptc_mode: String,
 
+    /// Programmatic Tool Calling runtime language: `ts` (official DSH 0.4.0 TypeScript via embedded V8 / Node) or `python` (container python3).
+    #[arg(long, env = "DSH_RL_PTC_LANG", default_value = "ts")]
+    ptc_lang: String,
+
     /// Enable prefix-shared read-only `ForkInspectorPlugin` on turn end (default ON in `--ptc-mode pure`, opt-in in standard mode).
     #[arg(long, env = "DSH_RL_FORK_INSPECTOR", default_value_t = false)]
     fork_inspector: bool,
@@ -208,12 +222,24 @@ struct SharedEndpointArgs {
     #[arg(long, env = "DSH_RL_NO_FORK_INSPECTOR", default_value_t = false)]
     no_fork_inspector: bool,
 
+    /// Critic strictness mode for `ForkInspectorPlugin`: `strict` (adversarial read-only audit) or `fast` (0-tool fast-path).
+    #[arg(long, env = "DSH_RL_FORK_INSPECTOR_MODE", default_value = "strict")]
+    fork_inspector_mode: String,
+
+    /// Optional separate model ID for heterogeneous `ForkInspectorPlugin` critic calls.
+    #[arg(long, env = "DSH_RL_FORK_INSPECTOR_MODEL")]
+    fork_inspector_model: Option<String>,
+
+    /// Sampling temperature for `ForkInspectorPlugin` critic calls (default: 0.0).
+    #[arg(long, env = "DSH_RL_FORK_INSPECTOR_TEMPERATURE", default_value_t = 0.0)]
+    fork_inspector_temperature: f32,
+
     /// Maximum `REJECT` continuation rounds for `ForkInspectorPlugin` (default: 2).
     #[arg(long, env = "DSH_RL_FORK_INSPECTOR_MAX_REVIEWS", default_value_t = 2)]
     fork_inspector_max_reviews: u32,
 
-    /// Minimum rollout steps before `ForkInspectorPlugin` triggers (default: 6).
-    #[arg(long, env = "DSH_RL_FORK_INSPECTOR_MIN_STEPS", default_value_t = 6)]
+    /// Minimum rollout steps before `ForkInspectorPlugin` triggers (default: 4).
+    #[arg(long, env = "DSH_RL_FORK_INSPECTOR_MIN_STEPS", default_value_t = 4)]
     fork_inspector_min_steps: u32,
 
     /// Optional per-call Python execution timeout in milliseconds for `run_code` (default: 180000; paused during host tool calls).
@@ -725,7 +751,8 @@ async fn build_episode_runtime(
     mcp_servers: Vec<McpServerConfig>,
     goal: Option<String>,
     goal_max_rounds: u32,
-    compaction_trigger_tokens: Option<u64>,
+    handoff_trigger_tokens: Option<u64>,
+    handoff_mode: HandoffMode,
     closed_book_mode: bool,
     strict_rl_hygiene: bool,
     block_detached_process: bool,
@@ -733,8 +760,12 @@ async fn build_episode_runtime(
     obs_pack_full_sends: Option<u32>,
     spill_threshold_chars: Option<usize>,
     ptc_mode: PtcMode,
+    ptc_lang: PtcLang,
     ptc_timeout_ms: Option<u64>,
     enable_fork_inspector: bool,
+    fork_inspector_mode: ForkInspectorMode,
+    fork_inspector_model: Option<String>,
+    fork_inspector_temperature: f32,
     fork_inspector_max_reviews: u32,
     fork_inspector_min_steps: u32,
     constitution: ConstitutionConfig,
@@ -797,7 +828,8 @@ async fn build_episode_runtime(
     if let Some(n) = spill_threshold_chars {
         ta_cfg.spill_policy.max_inline_chars = n;
     }
-    ta_cfg.compaction.trigger_tokens = compaction_trigger_tokens;
+    ta_cfg.compaction.trigger_tokens = handoff_trigger_tokens;
+    ta_cfg.compaction.mode = handoff_mode;
     switches.apply_to_tier_a(&mut ta_cfg);
     let todos = builtin.todos.clone();
     let todo_provider = Arc::new(move || todos.snapshot_lines());
@@ -812,6 +844,7 @@ async fn build_episode_runtime(
     let mut tb_cfg = TierBConfig {
         mcp_servers,
         ptc_mode,
+        ptc_lang,
         ..Default::default()
     };
     if let Some(ms) = ptc_timeout_ms {
@@ -822,6 +855,9 @@ async fn build_episode_runtime(
     tb_cfg.goal.max_rounds = goal_max_rounds;
     tb_cfg.goal.ptc_mode = ptc_mode == PtcMode::Pure;
     tb_cfg.enable_fork_inspector = enable_fork_inspector;
+    tb_cfg.fork_inspector.mode = fork_inspector_mode;
+    tb_cfg.fork_inspector.inspector_model = fork_inspector_model;
+    tb_cfg.fork_inspector.temperature = fork_inspector_temperature;
     tb_cfg.fork_inspector.max_reviews = fork_inspector_max_reviews;
     tb_cfg.fork_inspector.min_steps = fork_inspector_min_steps;
     switches.apply_to_tier_b(&mut tb_cfg);
@@ -1038,6 +1074,9 @@ async fn handle_rpc_request(
                 }
 
                 let parsed_ptc_mode = PtcMode::parse(&defaults.ptc_mode)?;
+                let parsed_ptc_lang = PtcLang::parse(&defaults.ptc_lang)?;
+                let parsed_handoff_mode = HandoffMode::parse(&defaults.handoff_mode)?;
+                let parsed_fi_mode = ForkInspectorMode::parse(&defaults.fork_inspector_mode)?;
                 let bundle = build_episode_runtime(
                     llm,
                     backend,
@@ -1046,9 +1085,12 @@ async fn handle_rpc_request(
                     default_mcp,
                     params.goal,
                     params.goal_max_rounds.unwrap_or(3),
-                    params
-                        .compaction_trigger_tokens
-                        .or(defaults.compaction_trigger_tokens),
+                    Some(
+                        params
+                            .compaction_trigger_tokens
+                            .unwrap_or(defaults.handoff_trigger_tokens),
+                    ),
+                    parsed_handoff_mode,
                     params.closed_book_mode.unwrap_or(defaults.closed_book_mode),
                     params.strict_rl_hygiene.unwrap_or(defaults.strict_rl_hygiene),
                     defaults.block_detached_process,
@@ -1056,8 +1098,12 @@ async fn handle_rpc_request(
                     defaults.obs_pack_full_sends,
                     defaults.spill_threshold_chars,
                     parsed_ptc_mode,
+                    parsed_ptc_lang,
                     defaults.ptc_timeout_ms,
                     resolve_fork_inspector(defaults, parsed_ptc_mode),
+                    parsed_fi_mode,
+                    defaults.fork_inspector_model.clone(),
+                    defaults.fork_inspector_temperature,
                     defaults.fork_inspector_max_reviews,
                     defaults.fork_inspector_min_steps,
                     ConstitutionConfig {
@@ -1382,6 +1428,9 @@ async fn main() -> Result<()> {
             let cancel_rx = spawn_signal_watcher();
 
             let parsed_ptc_mode = PtcMode::parse(&endpoint.ptc_mode)?;
+            let parsed_ptc_lang = PtcLang::parse(&endpoint.ptc_lang)?;
+            let parsed_handoff_mode = HandoffMode::parse(&endpoint.handoff_mode)?;
+            let parsed_fi_mode = ForkInspectorMode::parse(&endpoint.fork_inspector_mode)?;
             let enable_fork_inspector = resolve_fork_inspector(&endpoint, parsed_ptc_mode);
             let bundle = build_episode_runtime(
                 llm,
@@ -1391,7 +1440,8 @@ async fn main() -> Result<()> {
                 mcp_servers,
                 goal,
                 goal_max_rounds,
-                endpoint.compaction_trigger_tokens,
+                Some(endpoint.handoff_trigger_tokens),
+                parsed_handoff_mode,
                 endpoint.closed_book_mode,
                 endpoint.strict_rl_hygiene,
                 endpoint.block_detached_process,
@@ -1399,8 +1449,12 @@ async fn main() -> Result<()> {
                 endpoint.obs_pack_full_sends,
                 endpoint.spill_threshold_chars,
                 parsed_ptc_mode,
+                parsed_ptc_lang,
                 endpoint.ptc_timeout_ms,
                 enable_fork_inspector,
+                parsed_fi_mode,
+                endpoint.fork_inspector_model,
+                endpoint.fork_inspector_temperature,
                 endpoint.fork_inspector_max_reviews,
                 endpoint.fork_inspector_min_steps,
                 ConstitutionConfig {
@@ -1566,6 +1620,9 @@ async fn main() -> Result<()> {
                         ep.allow_unsafe_host_fs_tools,
                     )?;
                     let parsed_ptc_mode = PtcMode::parse(&ep.ptc_mode)?;
+                    let parsed_ptc_lang = PtcLang::parse(&ep.ptc_lang)?;
+                    let parsed_handoff_mode = HandoffMode::parse(&ep.handoff_mode)?;
+                    let parsed_fi_mode = ForkInspectorMode::parse(&ep.fork_inspector_mode)?;
                     let bundle = build_episode_runtime(
                         llm,
                         backend,
@@ -1574,7 +1631,8 @@ async fn main() -> Result<()> {
                         mcp,
                         item.goal,
                         8,
-                        ep.compaction_trigger_tokens,
+                        Some(ep.handoff_trigger_tokens),
+                        parsed_handoff_mode,
                         ep.closed_book_mode,
                         ep.strict_rl_hygiene,
                         ep.block_detached_process,
@@ -1582,8 +1640,12 @@ async fn main() -> Result<()> {
                         ep.obs_pack_full_sends,
                         ep.spill_threshold_chars,
                         parsed_ptc_mode,
+                        parsed_ptc_lang,
                         ep.ptc_timeout_ms,
                         resolve_fork_inspector(&ep, parsed_ptc_mode),
+                        parsed_fi_mode,
+                        ep.fork_inspector_model.clone(),
+                        ep.fork_inspector_temperature,
                         ep.fork_inspector_max_reviews,
                         ep.fork_inspector_min_steps,
                         ConstitutionConfig {
@@ -1733,6 +1795,9 @@ async fn main() -> Result<()> {
                         ep.allow_unsafe_host_fs_tools,
                     )?;
                     let parsed_ptc_mode = PtcMode::parse(&ep.ptc_mode)?;
+                    let parsed_ptc_lang = PtcLang::parse(&ep.ptc_lang)?;
+                    let parsed_handoff_mode = HandoffMode::parse(&ep.handoff_mode)?;
+                    let parsed_fi_mode = ForkInspectorMode::parse(&ep.fork_inspector_mode)?;
                     let bundle = build_episode_runtime(
                         llm,
                         backend,
@@ -1741,7 +1806,8 @@ async fn main() -> Result<()> {
                         mcp,
                         None,
                         8,
-                        ep.compaction_trigger_tokens,
+                        Some(ep.handoff_trigger_tokens),
+                        parsed_handoff_mode,
                         ep.closed_book_mode,
                         ep.strict_rl_hygiene,
                         ep.block_detached_process,
@@ -1749,8 +1815,12 @@ async fn main() -> Result<()> {
                         ep.obs_pack_full_sends,
                         ep.spill_threshold_chars,
                         parsed_ptc_mode,
+                        parsed_ptc_lang,
                         ep.ptc_timeout_ms,
                         resolve_fork_inspector(&ep, parsed_ptc_mode),
+                        parsed_fi_mode,
+                        ep.fork_inspector_model.clone(),
+                        ep.fork_inspector_temperature,
                         ep.fork_inspector_max_reviews,
                         ep.fork_inspector_min_steps,
                         ConstitutionConfig {
