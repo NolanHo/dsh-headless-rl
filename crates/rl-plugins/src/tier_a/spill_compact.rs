@@ -12,20 +12,20 @@ use serde_json::json;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SpillPolicyConfig {
-    /// Inline character threshold above which tool output is spilled to disk (default: `16_384`).
+    /// Inline character threshold above which tool output is spilled to disk (default: `65_536`).
     pub max_inline_chars: usize,
-    /// Number of leading characters kept inline in the preview (default: `6_000`).
+    /// Number of leading characters kept inline in the preview (default: `16_000`).
     pub head_chars: usize,
-    /// Number of trailing characters kept inline in the preview (default: `4_000`).
+    /// Number of trailing characters kept inline in the preview (default: `8_000`).
     pub tail_chars: usize,
 }
 
 impl Default for SpillPolicyConfig {
     fn default() -> Self {
         Self {
-            max_inline_chars: 16_384,
-            head_chars: 6_000,
-            tail_chars: 4_000,
+            max_inline_chars: 65_536,
+            head_chars: 16_000,
+            tail_chars: 8_000,
         }
     }
 }

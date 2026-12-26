@@ -175,6 +175,22 @@ struct SharedEndpointArgs {
     /// Constitution section IDs to omit (repeatable or comma-separated) for leave-one-section-out ablations.
     #[arg(long = "disable-constitution-section", value_delimiter = ',')]
     disable_constitution_sections: Vec<String>,
+
+    /// Optional byte threshold above which `observation_pack` archives tool outputs (default: 24576).
+    #[arg(long, env = "DSH_RL_OBS_PACK_THRESHOLD_BYTES")]
+    obs_pack_threshold_bytes: Option<usize>,
+
+    /// Optional full-send count before `observation_pack` replaces archived outputs with placeholders (default: 6).
+    #[arg(long, env = "DSH_RL_OBS_PACK_FULL_SENDS")]
+    obs_pack_full_sends: Option<u32>,
+
+    /// Optional character ceiling above which `spill_policy` truncates extreme tool outputs on write (default: 65536).
+    #[arg(long, env = "DSH_RL_SPILL_THRESHOLD_CHARS")]
+    spill_threshold_chars: Option<usize>,
+
+    /// Opt-in: block local detached processes (`nohup`/`disown`/`setsid`) in `admission` (default: false).
+    #[arg(long, env = "DSH_RL_BLOCK_DETACHED_PROCESS", default_value_t = false)]
+    block_detached_process: bool,
 }
 
 #[derive(Subcommand, Debug)]
@@ -590,7 +606,7 @@ fn resolve_plugin_switches(
         enable_tier_a.unwrap_or(!defaults.disable_tier_a),
         enable_tier_b.unwrap_or(!defaults.disable_tier_b),
         enable_sol_pi.unwrap_or(!defaults.disable_sol_pi),
-        Some(hybrid_ptc.unwrap_or(!defaults.no_hybrid_ptc)),
+        hybrid_ptc.or(defaults.no_hybrid_ptc.then_some(false)),
     );
     let file_map = load_plugins_config(defaults.plugins_config.as_deref())?;
     switches.apply_overrides(&file_map, &defaults.disable_plugins, &defaults.enable_plugins)?;
@@ -638,6 +654,10 @@ async fn build_episode_runtime(
     compaction_trigger_tokens: Option<u64>,
     closed_book_mode: bool,
     strict_rl_hygiene: bool,
+    block_detached_process: bool,
+    obs_pack_threshold_bytes: Option<usize>,
+    obs_pack_full_sends: Option<u32>,
+    spill_threshold_chars: Option<usize>,
     constitution: ConstitutionConfig,
     ledger_path: Option<PathBuf>,
     scratch_dir: PathBuf,
@@ -661,6 +681,12 @@ async fn build_episode_runtime(
     let mut sol_pi_cfg = SolPiConfig::default();
     sol_pi_cfg.ledger.path = ledger_path;
     sol_pi_cfg.constitution = constitution;
+    if let Some(n) = obs_pack_threshold_bytes {
+        sol_pi_cfg.observation_pack.threshold_bytes = n;
+    }
+    if let Some(n) = obs_pack_full_sends {
+        sol_pi_cfg.observation_pack.full_sends = n;
+    }
     switches.apply_to_sol_pi(&mut sol_pi_cfg);
     let jobs_handle = builtin.jobs.clone();
     let running_jobs = Arc::new(move || {
@@ -681,6 +707,10 @@ async fn build_episode_runtime(
     let mut ta_cfg = TierAConfig::default();
     ta_cfg.admission.closed_book_mode = closed_book_mode;
     ta_cfg.admission.strict_rl_hygiene = strict_rl_hygiene;
+    ta_cfg.admission.block_detached_process = block_detached_process;
+    if let Some(n) = spill_threshold_chars {
+        ta_cfg.spill_policy.max_inline_chars = n;
+    }
     ta_cfg.compaction.trigger_tokens = compaction_trigger_tokens;
     switches.apply_to_tier_a(&mut ta_cfg);
     let todos = builtin.todos.clone();
@@ -926,6 +956,10 @@ async fn handle_rpc_request(
                         .or(defaults.compaction_trigger_tokens),
                     params.closed_book_mode.unwrap_or(defaults.closed_book_mode),
                     params.strict_rl_hygiene.unwrap_or(defaults.strict_rl_hygiene),
+                    defaults.block_detached_process,
+                    defaults.obs_pack_threshold_bytes,
+                    defaults.obs_pack_full_sends,
+                    defaults.spill_threshold_chars,
                     ConstitutionConfig {
                         profile: ConstitutionProfile::parse(&defaults.constitution_profile)?,
                         disabled_sections: defaults.disable_constitution_sections.clone(),
@@ -1253,6 +1287,10 @@ async fn main() -> Result<()> {
                 endpoint.compaction_trigger_tokens,
                 endpoint.closed_book_mode,
                 endpoint.strict_rl_hygiene,
+                endpoint.block_detached_process,
+                endpoint.obs_pack_threshold_bytes,
+                endpoint.obs_pack_full_sends,
+                endpoint.spill_threshold_chars,
                 ConstitutionConfig {
                     profile: ConstitutionProfile::parse(&endpoint.constitution_profile)?,
                     disabled_sections: endpoint.disable_constitution_sections.clone(),
@@ -1421,6 +1459,10 @@ async fn main() -> Result<()> {
                         ep.compaction_trigger_tokens,
                         ep.closed_book_mode,
                         ep.strict_rl_hygiene,
+                        ep.block_detached_process,
+                        ep.obs_pack_threshold_bytes,
+                        ep.obs_pack_full_sends,
+                        ep.spill_threshold_chars,
                         ConstitutionConfig {
                             profile: ConstitutionProfile::parse(&ep.constitution_profile)?,
                             disabled_sections: ep.disable_constitution_sections.clone(),
@@ -1573,6 +1615,10 @@ async fn main() -> Result<()> {
                         ep.compaction_trigger_tokens,
                         ep.closed_book_mode,
                         ep.strict_rl_hygiene,
+                        ep.block_detached_process,
+                        ep.obs_pack_threshold_bytes,
+                        ep.obs_pack_full_sends,
+                        ep.spill_threshold_chars,
                         ConstitutionConfig {
                             profile: ConstitutionProfile::parse(&ep.constitution_profile)?,
                             disabled_sections: ep.disable_constitution_sections.clone(),

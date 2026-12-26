@@ -27,8 +27,8 @@ use sha2::{Digest, Sha256};
 
 use super::ledger::{EfficiencyLedger, EfficiencyLedgerEntry};
 
-pub const DEFAULT_THRESHOLD_BYTES: usize = 10_240;
-pub const DEFAULT_FULL_SENDS: u32 = 2;
+pub const DEFAULT_THRESHOLD_BYTES: usize = 24_576;
+pub const DEFAULT_FULL_SENDS: u32 = 6;
 pub const DEFAULT_EXCERPT_HEAD_BYTES: usize = 512;
 pub const DEFAULT_EXCERPT_TAIL_BYTES: usize = 512;
 pub const HARD_MAX_RECALL_BYTES: usize = 16_384;

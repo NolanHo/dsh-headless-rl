@@ -98,10 +98,10 @@ pub const PLUGIN_CATALOG: &[PluginDescriptor] = &[
         id: "thrash_guard",
         aliases: &["loop_guard"],
         tier: "tier_a",
-        default_enabled: true,
+        default_enabled: false,
         tools: &[],
         hooks: &["pre_step", "post_tool"],
-        description: "Repetitive tool-call & consecutive-error loop breaker (nudge -> LoopDetected early stop)",
+        description: "Repetitive tool-call & consecutive-error loop breaker (nudge -> LoopDetected early stop; opt-in)",
     },
     PluginDescriptor {
         id: "spill_policy",
@@ -110,16 +110,16 @@ pub const PLUGIN_CATALOG: &[PluginDescriptor] = &[
         default_enabled: true,
         tools: &[],
         hooks: &["post_tool"],
-        description: "Spills oversized tool outputs to scratch files with head+tail previews",
+        description: "High-ceiling (64 KiB) safety spill for extreme tool outputs to scratch files with head+tail previews",
     },
     PluginDescriptor {
         id: "micro_compact",
         aliases: &["pruner"],
         tier: "tier_a",
-        default_enabled: true,
+        default_enabled: false,
         tools: &[],
         hooks: &["pre_step"],
-        description: "Sliding-window compacting of older large tool outputs while preserving recent KV-cache window",
+        description: "Sliding-window compacting of older large tool outputs (opt-in; disabled by default due to KV-cache invalidation)",
     },
     PluginDescriptor {
         id: "compaction",
@@ -134,29 +134,29 @@ pub const PLUGIN_CATALOG: &[PluginDescriptor] = &[
         id: "code_structure",
         aliases: &["ast"],
         tier: "tier_a",
-        default_enabled: true,
+        default_enabled: false,
         tools: &["code_structure"],
         hooks: &[],
-        description: "Native Rust tree-sitter AST outline & symbol search (Rust/Python/TS/JS/Go/C/C++)",
+        description: "Native Rust tree-sitter AST outline & symbol search (Rust/Python/TS/JS/Go/C/C++; opt-in)",
     },
     PluginDescriptor {
         id: "subagent",
         aliases: &["delegation"],
         tier: "tier_a",
-        default_enabled: true,
+        default_enabled: false,
         tools: &["subagent", "wait_agent", "list_agents"],
         hooks: &["turn_guard"],
-        description: "In-process async child agent delegation with depth cap and turn guard",
+        description: "In-process async child agent delegation with depth cap and turn guard (opt-in for multi-agent RL)",
     },
     // Tier B advanced plugins (4)
     PluginDescriptor {
         id: "ptc",
         aliases: &["run_code", "hybrid_ptc"],
         tier: "tier_b",
-        default_enabled: true,
+        default_enabled: false,
         tools: &["run_code"],
         hooks: &[],
-        description: "Hybrid Programmatic Tool Calling persistent Python REPL with tools.<name>() proxy and deadline exemption",
+        description: "Hybrid Programmatic Tool Calling persistent Python REPL with tools.<name>() proxy (opt-in)",
     },
     PluginDescriptor {
         id: "skills",
@@ -185,15 +185,15 @@ pub const PLUGIN_CATALOG: &[PluginDescriptor] = &[
         hooks: &["prompt_section", "turn_guard"],
         description: "Headless multi-round goal state machine and turn guard",
     },
-    // SoL-Pi efficiency suite + Kagari RL discipline modules (6)
+    // SoL-Pi efficiency suite + Kagari RL discipline modules (7)
     PluginDescriptor {
         id: "action_fusion",
         aliases: &["edit_and_run"],
         tier: "sol_pi",
-        default_enabled: true,
+        default_enabled: false,
         tools: &["edit_and_run"],
         hooks: &[],
-        description: "Fuses edit/write/apply_patch + follow-up validation command with per-file serialization, SHA-256 interference guard, and admission checks",
+        description: "Fuses edit/write/apply_patch + follow-up validation command with SHA-256 interference guard (opt-in)",
     },
     PluginDescriptor {
         id: "observation_pack",
@@ -208,19 +208,19 @@ pub const PLUGIN_CATALOG: &[PluginDescriptor] = &[
         id: "evidence_reducer",
         aliases: &["evidence"],
         tier: "sol_pi",
-        default_enabled: true,
+        default_enabled: false,
         tools: &[],
         hooks: &["post_tool"],
-        description: "Fail-open verbatim-quote reduction of long diagnostic build/test logs into kagari_evidence_receipt_v1",
+        description: "Fail-open verbatim-quote reduction of long diagnostic build/test logs into kagari_evidence_receipt_v1 (opt-in)",
     },
     PluginDescriptor {
         id: "economic_compact",
         aliases: &["econ_compact"],
         tier: "sol_pi",
-        default_enabled: true,
+        default_enabled: false,
         tools: &[],
         hooks: &["pre_step"],
-        description: "KV-cache economics compaction gate balancing prefix-rewrite debt against remaining step horizon with window-protection override",
+        description: "KV-cache economics compaction gate balancing prefix-rewrite debt against remaining step horizon (opt-in)",
     },
     PluginDescriptor {
         id: "kagari_constitution",
@@ -235,10 +235,10 @@ pub const PLUGIN_CATALOG: &[PluginDescriptor] = &[
         id: "verify_edits",
         aliases: &["kagari_turn_guard"],
         tier: "sol_pi",
-        default_enabled: true,
+        default_enabled: false,
         tools: &[],
         hooks: &["post_tool", "turn_guard"],
-        description: "One-shot verification-first turn guard nudging unverified code edits before turn completion",
+        description: "One-shot verification-first turn guard nudging unverified code edits before turn completion (opt-in)",
     },
     PluginDescriptor {
         id: "exit_guard",
@@ -301,6 +301,9 @@ pub struct PluginSwitchSet {
 }
 
 impl Default for PluginSwitchSet {
+    /// Ablation-proven RL defaults: builtin-6 + safe `admission` + 64 KiB `spill_policy`
+    /// + `compaction` + `observation_pack` + `kagari_constitution` (+ zero-overhead `skills`/`mcp`/`goal`).
+    /// Experimental/low-adoption/harmful plugins remain 100% toggleable via `--enable-plugin`.
     fn default() -> Self {
         Self {
             bash: true,
@@ -310,22 +313,22 @@ impl Default for PluginSwitchSet {
             search: true,
             todo: true,
             admission: true,
-            thrash_guard: true,
+            thrash_guard: false,
             spill_policy: true,
-            micro_compact: true,
+            micro_compact: false,
             compaction: true,
-            code_structure: true,
-            subagent: true,
-            ptc: true,
+            code_structure: false,
+            subagent: false,
+            ptc: false,
             skills: true,
             mcp: true,
             goal: true,
-            action_fusion: true,
+            action_fusion: false,
             observation_pack: true,
-            evidence_reducer: true,
-            economic_compact: true,
+            evidence_reducer: false,
+            economic_compact: false,
             kagari_constitution: true,
-            verify_edits: true,
+            verify_edits: false,
             exit_guard: false,
         }
     }
@@ -546,29 +549,27 @@ mod tests {
     fn supports_leave_one_out_and_additive_ablations_across_all_24_plugins() {
         assert_eq!(PLUGIN_CATALOG.len(), 24);
 
-        // Leave-one-out via aliases & hyphenated names (including SoL-Pi modules)
+        // Leave-one-out & opt-in via aliases & hyphenated names across all 24 plugins
         let mut set = PluginSwitchSet::default();
+        assert!(set.observation_pack && set.kagari_constitution && set.admission && set.spill_policy);
+        assert!(!set.micro_compact && !set.ptc && !set.action_fusion && !set.code_structure && !set.evidence_reducer);
         set.apply_overrides(
             &BTreeMap::from([
-                ("run-code".into(), false),
-                ("edit-and-run".into(), false),
+                ("run-code".into(), true),
+                ("edit-and-run".into(), true),
                 ("obs-recall".into(), false),
             ]),
-            &[
-                "subagent".into(),
-                "code-structure".into(),
-                "kagari-constitution".into(),
-            ],
-            &[],
+            &["kagari-constitution".into()],
+            &["subagent".into(), "code-structure".into()],
         )
         .unwrap();
-        assert!(!set.ptc);
-        assert!(!set.action_fusion);
+        assert!(set.ptc);
+        assert!(set.action_fusion);
         assert!(!set.observation_pack);
-        assert!(!set.subagent);
-        assert!(!set.code_structure);
+        assert!(set.subagent);
+        assert!(set.code_structure);
         assert!(!set.kagari_constitution);
-        assert!(set.evidence_reducer && set.economic_compact && set.verify_edits);
+        assert!(!set.evidence_reducer && !set.economic_compact && !set.verify_edits);
 
         // Additive ablation: disable all Tier A, Tier B, and SoL-Pi, then enable ONLY admission + ptc + action_fusion
         let mut additive = PluginSwitchSet::default();
