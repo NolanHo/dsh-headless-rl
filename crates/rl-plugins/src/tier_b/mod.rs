@@ -20,7 +20,10 @@ pub use mcp::{
     McpCallResult, McpClient, McpProxyTool, McpServerConfig, McpToolInfo, McpTransport,
     register_mcp_servers,
 };
-pub use ptc::{PtcConfig, PtcMode, PtcPromptSection, PtcTool};
+pub use ptc::{
+    PtcConfig, PtcMode, PtcPromptSection, PtcTool, ResolvedPython, ensure_python_bin,
+    extract_python_archive, resolve_python_bin,
+};
 pub use skills::{SkillEntry, SkillTool, SkillsCatalog, SkillsConfig, SkillsPromptSection};
 
 fn default_true() -> bool {
@@ -109,7 +112,20 @@ pub async fn register_tier_b(
         PtcMode::Off
     };
     let ptc = if effective_ptc_mode != PtcMode::Off {
-        let tool = Arc::new(PtcTool::new(cfg.ptc, registry_handle.clone()));
+        let resolved = ensure_python_bin(&cfg.ptc.python_bin, None)?;
+        tracing::info!(
+            python_bin = %resolved.bin,
+            source = resolved.source,
+            mode = effective_ptc_mode.as_str(),
+            "PTC Python 3 runtime initialized"
+        );
+        let mut ptc_cfg = cfg.ptc;
+        ptc_cfg.python_bin = resolved.bin;
+        let tool = Arc::new(PtcTool::with_python_home(
+            ptc_cfg,
+            resolved.python_home,
+            registry_handle.clone(),
+        ));
         registry.register_tool(tool.clone());
         if effective_ptc_mode == PtcMode::Pure {
             registry.register_prompt_section(Arc::new(PtcPromptSection::new(registry_handle)));
@@ -151,4 +167,65 @@ pub async fn register_tier_b(
         mcp_clients,
         goal,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use rl_core::{Tool, ToolContext};
+    use rl_protocol::{ToolDefinition, ToolResult};
+    use serde_json::{Value, json};
+
+    struct DummyTool;
+
+    #[async_trait]
+    impl Tool for DummyTool {
+        fn definition(&self) -> ToolDefinition {
+            ToolDefinition {
+                name: "dummy_read".into(),
+                description: "Dummy tool".into(),
+                parameters: json!({ "type": "object", "properties": {} }),
+            }
+        }
+
+        async fn execute(&self, _ctx: &ToolContext, _args: Value) -> Result<ToolResult> {
+            Ok(ToolResult {
+                call_id: String::new(),
+                name: "dummy_read".into(),
+                content: "ok".into(),
+                is_error: false,
+                metadata: None,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn pure_ptc_fails_loud_when_python_missing_and_not_embedded() {
+        let mut reg = PluginRegistry::new();
+        reg.register_tool(Arc::new(DummyTool));
+        let handle = RegistryHandle::new();
+        let mut cfg = TierBConfig {
+            enable_ptc: true,
+            ptc_mode: PtcMode::Pure,
+            enable_skills: false,
+            enable_mcp: false,
+            enable_goal: false,
+            ..Default::default()
+        };
+        cfg.ptc.python_bin = "__nonexistent_python_binary_xyz__".to_string();
+
+        let res = register_tier_b(&mut reg, handle, cfg).await;
+        if cfg!(dsh_rl_embedded_python) {
+            let handles = res.expect("embedded python should satisfy pure PTC");
+            assert!(handles.ptc.is_some());
+            let exposed: Vec<String> = reg.tool_definitions().into_iter().map(|d| d.name).collect();
+            assert_eq!(exposed, vec!["run_code".to_string()]);
+        } else {
+            assert!(
+                res.is_err(),
+                "Pure-PTC must fail loud rather than silently faking Standard mode when no Python exists"
+            );
+        }
+    }
 }

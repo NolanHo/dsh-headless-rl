@@ -168,7 +168,7 @@ struct SharedEndpointArgs {
     #[arg(long)]
     ledger_path: Option<PathBuf>,
 
-    /// Constitution profile when `kagari_constitution` is enabled: `rl`, `kagari`, or `minimal`.
+    /// Constitution profile when `kagari_constitution` is enabled: `rl`, `ptc`, `kagari`, or `minimal`.
     #[arg(long, env = "DSH_RL_CONSTITUTION_PROFILE", default_value = "rl")]
     constitution_profile: String,
 
@@ -195,6 +195,10 @@ struct SharedEndpointArgs {
     /// Programmatic Tool Calling mode: `off` (standard tools), `hybrid` (`run_code` + direct tools), or `pure` (`run_code`-only surface wrapping host tools).
     #[arg(long, env = "DSH_RL_PTC_MODE", default_value = "off")]
     ptc_mode: String,
+
+    /// Optional per-call Python execution timeout in milliseconds for `run_code` (default: 180000; paused during host tool calls).
+    #[arg(long, env = "DSH_RL_PTC_TIMEOUT_MS")]
+    ptc_timeout_ms: Option<u64>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -667,6 +671,7 @@ async fn build_episode_runtime(
     obs_pack_full_sends: Option<u32>,
     spill_threshold_chars: Option<usize>,
     ptc_mode: PtcMode,
+    ptc_timeout_ms: Option<u64>,
     constitution: ConstitutionConfig,
     ledger_path: Option<PathBuf>,
     scratch_dir: PathBuf,
@@ -689,7 +694,15 @@ async fn build_episode_runtime(
     // and `economic_compact` provides its controller to `CompactionPlugin`.
     let mut sol_pi_cfg = SolPiConfig::default();
     sol_pi_cfg.ledger.path = ledger_path;
-    sol_pi_cfg.constitution = constitution;
+    let mut effective_constitution = constitution;
+    if effective_constitution.profile == ConstitutionProfile::Ptc && ptc_mode == PtcMode::Off {
+        tracing::warn!(
+            "PTC constitution requested with ptc_mode=off; falling back to `rl` constitution profile"
+        );
+        effective_constitution.profile = ConstitutionProfile::Rl;
+    }
+    sol_pi_cfg.constitution = effective_constitution;
+    sol_pi_cfg.observation_pack.recall_hint_ptc = ptc_mode == PtcMode::Pure;
     if let Some(n) = obs_pack_threshold_bytes {
         sol_pi_cfg.observation_pack.threshold_bytes = n;
     }
@@ -737,6 +750,9 @@ async fn build_episode_runtime(
         ptc_mode,
         ..Default::default()
     };
+    if let Some(ms) = ptc_timeout_ms {
+        tb_cfg.ptc.timeout_ms = ms;
+    }
     tb_cfg.skills.roots = skill_roots;
     tb_cfg.goal.initial_goal = goal;
     tb_cfg.goal.max_rounds = goal_max_rounds;
@@ -971,6 +987,7 @@ async fn handle_rpc_request(
                     defaults.obs_pack_full_sends,
                     defaults.spill_threshold_chars,
                     PtcMode::parse(&defaults.ptc_mode)?,
+                    defaults.ptc_timeout_ms,
                     ConstitutionConfig {
                         profile: ConstitutionProfile::parse(&defaults.constitution_profile)?,
                         disabled_sections: defaults.disable_constitution_sections.clone(),
@@ -1303,6 +1320,7 @@ async fn main() -> Result<()> {
                 endpoint.obs_pack_full_sends,
                 endpoint.spill_threshold_chars,
                 PtcMode::parse(&endpoint.ptc_mode)?,
+                endpoint.ptc_timeout_ms,
                 ConstitutionConfig {
                     profile: ConstitutionProfile::parse(&endpoint.constitution_profile)?,
                     disabled_sections: endpoint.disable_constitution_sections.clone(),
@@ -1476,6 +1494,7 @@ async fn main() -> Result<()> {
                         ep.obs_pack_full_sends,
                         ep.spill_threshold_chars,
                         PtcMode::parse(&ep.ptc_mode)?,
+                        ep.ptc_timeout_ms,
                         ConstitutionConfig {
                             profile: ConstitutionProfile::parse(&ep.constitution_profile)?,
                             disabled_sections: ep.disable_constitution_sections.clone(),
@@ -1633,6 +1652,7 @@ async fn main() -> Result<()> {
                         ep.obs_pack_full_sends,
                         ep.spill_threshold_chars,
                         PtcMode::parse(&ep.ptc_mode)?,
+                        ep.ptc_timeout_ms,
                         ConstitutionConfig {
                             profile: ConstitutionProfile::parse(&ep.constitution_profile)?,
                             disabled_sections: ep.disable_constitution_sections.clone(),

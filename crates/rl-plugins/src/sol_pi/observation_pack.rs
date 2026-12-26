@@ -46,6 +46,9 @@ pub struct ObservationPackConfig {
     pub excerpt_tail_bytes: usize,
     pub max_recall_bytes: usize,
     pub max_recall_lines: usize,
+    /// When true (Pure-PTC mode), placeholder hints use Python `tools.obs_recall(id="...", offset=0)`
+    /// instead of top-level JSON `obs_recall({ id: "...", offset: 0 })`.
+    pub recall_hint_ptc: bool,
 }
 
 impl Default for ObservationPackConfig {
@@ -57,6 +60,7 @@ impl Default for ObservationPackConfig {
             excerpt_tail_bytes: DEFAULT_EXCERPT_TAIL_BYTES,
             max_recall_bytes: HARD_MAX_RECALL_BYTES,
             max_recall_lines: HARD_MAX_RECALL_LINES,
+            recall_hint_ptc: false,
         }
     }
 }
@@ -276,10 +280,18 @@ impl ObservationPackStore {
     pub fn build_placeholder(&self, meta: &ArchivedObservation, text: &str) -> String {
         let head = complete_line_excerpt(text, self.config.excerpt_head_bytes, false);
         let tail = complete_line_excerpt(text, self.config.excerpt_tail_bytes, true);
-        let mut parts = vec![format!(
-            "[observation archived: id={}, bytes={}, lines={} — call obs_recall({{ id: {:?}, offset: 0 }}) for exact paged recall]",
-            meta.id, meta.bytes, meta.lines, meta.id
-        )];
+        let header = if self.config.recall_hint_ptc {
+            format!(
+                "[observation archived: id={}, bytes={}, lines={} — call tools.obs_recall(id={:?}, offset=0) for exact paged recall]",
+                meta.id, meta.bytes, meta.lines, meta.id
+            )
+        } else {
+            format!(
+                "[observation archived: id={}, bytes={}, lines={} — call obs_recall({{ id: {:?}, offset: 0 }}) for exact paged recall]",
+                meta.id, meta.bytes, meta.lines, meta.id
+            )
+        };
+        let mut parts = vec![header];
         if !head.is_empty() {
             parts.push(format!(
                 "[head excerpt, up to {} bytes]",

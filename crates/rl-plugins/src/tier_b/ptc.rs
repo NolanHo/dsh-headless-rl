@@ -9,7 +9,8 @@
 //! the tool result is returned to Python.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
@@ -20,6 +21,7 @@ use rl_core::{PromptSection, RegistryHandle, Tool, ToolContext};
 use rl_protocol::{ToolCall, ToolDefinition, ToolResult};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex;
@@ -27,28 +29,98 @@ use tokio::sync::Mutex;
 const FRAME_PREFIX: &str = "__DSH_PTC_JSON__:";
 const STDERR_CAPTURE_LIMIT: usize = 4096;
 
+#[cfg(dsh_rl_embedded_python)]
+const EMBEDDED_PYTHON_TAR_ZST: Option<&[u8]> =
+    Some(include_bytes!(env!("DSH_RL_EMBED_PYTHON_PATH")));
+#[cfg(not(dsh_rl_embedded_python))]
+const EMBEDDED_PYTHON_TAR_ZST: Option<&[u8]> = None;
+
 /// Persistent Python REPL worker script communicating over framed JSON lines on real stdin/stdout.
 const PTC_WORKER_SCRIPT: &str = r#"
 import ast
 import contextlib
 import io
 import json
+import os
 import sys
 import traceback
+import types
 
 _PROTO_OUT = sys.__stdout__
 _PROTO_IN = sys.__stdin__
 _PREFIX = "__DSH_PTC_JSON__:"
+_MAX_CAPTURE_CHARS = 524288
+_PRIMARY_ARGS = json.loads(os.environ.pop("DSH_PTC_PRIMARY_ARGS", "{}") or "{}")
 
 def _send(obj):
     _PROTO_OUT.write(_PREFIX + json.dumps(obj, ensure_ascii=False, default=str) + "\n")
     _PROTO_OUT.flush()
+
+class _CappedIO(io.StringIO):
+    def __init__(self, limit=_MAX_CAPTURE_CHARS):
+        super().__init__()
+        self._limit = limit
+        self._written = 0
+        self._truncated = False
+
+    def write(self, s):
+        if not isinstance(s, str):
+            s = str(s)
+        n = len(s)
+        if self._written < self._limit:
+            rem = self._limit - self._written
+            if n <= rem:
+                super().write(s)
+            else:
+                super().write(s[:rem])
+                self._truncated = True
+        else:
+            self._truncated = True
+        self._written += n
+        return n
+
+    def final_value(self):
+        val = self.getvalue()
+        if self._truncated:
+            val += f"\n...[worker stdout/stderr capped at {self._limit} chars; total {self._written} chars]"
+        return val
+
+class _ToolResultDict(dict):
+    """Tool result dict whose missing keys transparently fall back to `metadata` (e.g. exit_code, timed_out)."""
+    def __missing__(self, key):
+        meta = dict.get(self, "metadata")
+        if isinstance(meta, dict) and key in meta:
+            return meta[key]
+        raise KeyError(key)
+
+    def get(self, key, default=None):
+        if dict.__contains__(self, key):
+            return dict.__getitem__(self, key)
+        meta = dict.get(self, "metadata")
+        if isinstance(meta, dict) and key in meta:
+            return meta[key]
+        return default
+
+    def __contains__(self, key):
+        if dict.__contains__(self, key):
+            return True
+        meta = dict.get(self, "metadata")
+        return isinstance(meta, dict) and key in meta
+
+def _wrap_result(resp):
+    return _ToolResultDict({
+        "content": resp.get("content", ""),
+        "is_error": bool(resp.get("is_error", False)),
+        "metadata": resp.get("metadata"),
+    })
 
 def call_tool(name, args=None):
     if not isinstance(name, str) or not name:
         raise ValueError("call_tool(name, args) requires a non-empty tool name string")
     if args is None:
         args = {}
+    elif isinstance(args, str) and name in _PRIMARY_ARGS:
+        args = {_PRIMARY_ARGS[name]: args}
     elif not isinstance(args, dict):
         raise ValueError("call_tool(name, args) expects args to be a dict or None")
     _send({"op": "tool_call", "name": name, "args": args})
@@ -58,20 +130,25 @@ def call_tool(name, args=None):
     resp = json.loads(line)
     if resp.get("op") != "tool_result":
         raise RuntimeError(f"unexpected PTC host frame: {resp!r}")
-    return {
-        "content": resp.get("content", ""),
-        "is_error": bool(resp.get("is_error", False)),
-        "metadata": resp.get("metadata"),
-    }
+    return _wrap_result(resp)
 
-class _ToolsProxy:
+class _ToolsModule(types.ModuleType):
+    def __init__(self):
+        super().__init__("tools", "Host workspace tools proxy for Programmatic Tool Calling")
+
     def __getattr__(self, name):
         if name.startswith("_"):
             raise AttributeError(name)
         def _invoke(args=None, **kwargs):
-            if args is not None and not isinstance(args, dict):
-                raise ValueError(f"tools.{name}(...) expects a dict positional arg or keyword args")
-            merged = dict(args) if args is not None else {}
+            if args is None:
+                merged = {}
+            elif isinstance(args, dict):
+                merged = dict(args)
+            elif isinstance(args, str) and name in _PRIMARY_ARGS:
+                merged = {_PRIMARY_ARGS[name]: args}
+            else:
+                hint = f", a positional str for `{_PRIMARY_ARGS[name]}`," if name in _PRIMARY_ARGS else ""
+                raise ValueError(f"tools.{name}(...) expects a dict positional arg{hint} or keyword args")
             merged.update(kwargs)
             return call_tool(name, merged)
         _invoke.__name__ = name
@@ -80,7 +157,40 @@ class _ToolsProxy:
     def __getitem__(self, name):
         return self.__getattr__(name)
 
-tools = _ToolsProxy()
+tools = _ToolsModule()
+sys.modules["tools"] = tools
+
+def batch_tools(calls):
+    if not isinstance(calls, (list, tuple)):
+        raise ValueError("batch_tools(calls) expects a list of (name, args) tuples or {'name': ..., 'args': ...} dicts")
+    normalized = []
+    for item in calls:
+        if isinstance(item, dict):
+            name = item.get("name")
+            args = item.get("args")
+        elif isinstance(item, (list, tuple)) and len(item) == 2:
+            name, args = item[0], item[1]
+        else:
+            raise ValueError(f"invalid batch_tools entry: {item!r}")
+        if not isinstance(name, str) or not name:
+            raise ValueError("each batch_tools entry requires a non-empty tool name string")
+        if args is None:
+            args = {}
+        elif isinstance(args, str) and name in _PRIMARY_ARGS:
+            args = {_PRIMARY_ARGS[name]: args}
+        elif not isinstance(args, dict):
+            raise ValueError(f"batch_tools args for {name!r} must be a dict")
+        normalized.append({"name": name, "args": args})
+    if not normalized:
+        return []
+    _send({"op": "tool_call_batch", "calls": normalized})
+    line = _PROTO_IN.readline()
+    if not line:
+        raise RuntimeError("PTC host closed pipe while awaiting tool_results")
+    resp = json.loads(line)
+    if resp.get("op") != "tool_results":
+        raise RuntimeError(f"unexpected PTC host frame: {resp!r}")
+    return [_wrap_result(item) for item in (resp.get("results") or [])]
 
 def inspect(*values):
     for val in values:
@@ -94,7 +204,7 @@ def inspect(*values):
         else:
             print(repr(val))
 
-_NS = {"__name__": "__main__", "call_tool": call_tool, "tools": tools, "inspect": inspect}
+_NS = {"__name__": "__main__", "call_tool": call_tool, "tools": tools, "batch_tools": batch_tools, "inspect": inspect}
 
 def _exec_cell(code):
     tree = ast.parse(code, "<run_code>", "exec")
@@ -107,6 +217,20 @@ def _exec_cell(code):
     else:
         exec(compile(tree, "<run_code>", "exec"), _NS, _NS)
     return last_val
+
+def _safe_result(val):
+    if val is None:
+        return None
+    if isinstance(val, str):
+        return val if len(val) <= _MAX_CAPTURE_CHARS else val[:_MAX_CAPTURE_CHARS] + "\n...[result truncated]"
+    try:
+        rendered = json.dumps(val, ensure_ascii=False, default=str)
+        if len(rendered) <= _MAX_CAPTURE_CHARS:
+            return val
+        return rendered[:_MAX_CAPTURE_CHARS] + "...[result truncated]"
+    except Exception:
+        s = repr(val)
+        return s if len(s) <= _MAX_CAPTURE_CHARS else s[:_MAX_CAPTURE_CHARS] + "...[result truncated]"
 
 for _raw in _PROTO_IN:
     _raw = _raw.strip()
@@ -124,9 +248,10 @@ for _raw in _PROTO_IN:
         continue
     _NS["call_tool"] = call_tool
     _NS.setdefault("tools", tools)
+    _NS.setdefault("batch_tools", batch_tools)
     _NS.setdefault("inspect", inspect)
-    _out_buf = io.StringIO()
-    _err_buf = io.StringIO()
+    _out_buf = _CappedIO()
+    _err_buf = _CappedIO()
     _result = None
     _error = None
     try:
@@ -136,9 +261,9 @@ for _raw in _PROTO_IN:
         _error = traceback.format_exc()
     _send({
         "op": "done",
-        "stdout": _out_buf.getvalue(),
-        "stderr": _err_buf.getvalue(),
-        "result": _result,
+        "stdout": _out_buf.final_value(),
+        "stderr": _err_buf.final_value(),
+        "result": _safe_result(_result),
         "error": _error,
     })
 "#;
@@ -203,9 +328,10 @@ impl PromptSection for PtcPromptSection {
             "# Programmatic Tool Calling (`run_code`)".to_string(),
             String::new(),
             "You operate in pure Programmatic Tool Calling (PTC) mode. Execute Python code via `run_code` in a persistent REPL session where variables, imports, and helpers persist across calls.".to_string(),
-            "- Call host workspace tools from Python via `tools.<name>(**kwargs)` (returns `{\"content\": str, \"is_error\": bool, \"metadata\": ...}`).".to_string(),
-            "- Batch independent inspections, file reads, searches, and checks inside one Python script instead of single-step round-trips.".to_string(),
-            "- Filter and summarize large outputs in Python before calling `print(...)` / `inspect(...)` to keep context compact.".to_string(),
+            "- Call host workspace tools with Python keyword syntax `tools.<name>(key=val, ...)` (using `=`, never JSON `:`), returning `{\"content\": str, \"is_error\": bool, \"metadata\": ...}`.".to_string(),
+            "- Run independent host calls in parallel via `batch_tools([(\"read\", {\"path\": \"a.py\"}), (\"grep\", {\"pattern\": \"foo\"})])`.".to_string(),
+            "- Prefer `tools.bash(command=\"...\", timeout_ms=60000)` for long builds or tests (host tool calls pause the Python timeout clock, whereas direct `subprocess.run` or `time.sleep` consumes Python timeout budget; use `tools.job_output(job_id=..., wait=True)` instead of `time.sleep` loops).".to_string(),
+            "- Batch inspections and filter/summarize large outputs in Python before `print(...)` / `inspect(...)` to keep context compact.".to_string(),
             String::new(),
             "## Callable host tools (`tools.<name>(...)`)".to_string(),
         ];
@@ -260,12 +386,201 @@ pub struct PtcConfig {
     pub max_tool_calls_per_exec: usize,
 }
 
+/// Resolved Python 3 runtime binary and optional `PYTHONHOME` for relocatable standalone installs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedPython {
+    pub bin: String,
+    pub python_home: Option<PathBuf>,
+    pub source: &'static str,
+}
+
+/// Probe whether `configured` (or standard Python 3 fallback paths when `configured == "python3"`)
+/// resolves to an executable Python 3 interpreter on the host/container.
+pub fn resolve_python_bin(configured: &str) -> Option<String> {
+    let mut candidates: Vec<&str> = Vec::with_capacity(6);
+    let trimmed = configured.trim();
+    if !trimmed.is_empty() {
+        candidates.push(trimmed);
+    }
+    if trimmed.is_empty() || trimmed == "python3" {
+        for fallback in [
+            "python",
+            "/usr/bin/python3",
+            "/usr/local/bin/python3",
+            "/opt/conda/bin/python3",
+            "/opt/miniconda3/bin/python3",
+        ] {
+            if !candidates.contains(&fallback) {
+                candidates.push(fallback);
+            }
+        }
+    }
+    for cand in candidates {
+        if verify_python3_executable(Path::new(cand), None) {
+            return Some(cand.to_string());
+        }
+    }
+    None
+}
+
+fn verify_python3_executable(bin: &Path, python_home: Option<&Path>) -> bool {
+    let mut cmd = std::process::Command::new(bin);
+    cmd.arg("--version").stdin(Stdio::null());
+    if let Some(home) = python_home {
+        cmd.env("PYTHONHOME", home);
+    }
+    let Ok(out) = cmd.output() else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let combined = format!(
+        "{} {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    combined.contains("Python 3.")
+}
+
+/// Extract a zstd-compressed standalone Python tar archive (`py/bin/python3...`) into a
+/// content-addressed cache directory under `cache_root` (concurrency-safe atomic rename).
+pub fn extract_python_archive(archive_bytes: &[u8], cache_root: &Path) -> Result<ResolvedPython> {
+    let mut hasher = Sha256::new();
+    hasher.update(archive_bytes);
+    let digest = format!("{:x}", hasher.finalize());
+    let short_hash = &digest[..12];
+
+    let target_root = cache_root.join(format!("dsh-rl-embedded-python-{short_hash}"));
+    let home_dir = target_root.join("py");
+    let py_bin = find_extracted_python_bin(&home_dir);
+    if let Some(existing) = py_bin
+        && verify_python3_executable(&existing, Some(&home_dir))
+    {
+        return Ok(ResolvedPython {
+            bin: existing.to_string_lossy().into_owned(),
+            python_home: Some(home_dir),
+            source: "embedded_cached",
+        });
+    }
+
+    std::fs::create_dir_all(cache_root)
+        .with_context(|| format!("failed to create PTC python cache root {:?}", cache_root))?;
+    let staging = cache_root.join(format!(
+        "dsh-rl-embedded-python-{short_hash}.tmp-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&staging)
+        .with_context(|| format!("failed to create PTC python staging dir {:?}", staging))?;
+
+    let unpack_res = (|| -> Result<()> {
+        let decoder = zstd::stream::read::Decoder::new(Cursor::new(archive_bytes))
+            .context("failed to initialize zstd decoder for embedded python archive")?;
+        let mut archive = tar::Archive::new(decoder);
+        archive
+            .unpack(&staging)
+            .context("failed to unpack embedded python tar archive")?;
+        Ok(())
+    })();
+    if let Err(err) = unpack_res {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(err);
+    }
+
+    // Atomically move staging into place (another concurrent session may win the race).
+    if std::fs::rename(&staging, &target_root).is_err() {
+        let _ = std::fs::remove_dir_all(&staging);
+    }
+
+    let extracted_bin = find_extracted_python_bin(&home_dir).ok_or_else(|| {
+        anyhow::anyhow!(
+            "embedded python archive extracted to {:?} but bin/python3 was not found",
+            home_dir
+        )
+    })?;
+    if !verify_python3_executable(&extracted_bin, Some(&home_dir)) {
+        bail!(
+            "extracted embedded python binary {:?} failed `--version` check",
+            extracted_bin
+        );
+    }
+    Ok(ResolvedPython {
+        bin: extracted_bin.to_string_lossy().into_owned(),
+        python_home: Some(home_dir),
+        source: "embedded_extracted",
+    })
+}
+
+fn find_extracted_python_bin(home_dir: &Path) -> Option<PathBuf> {
+    for rel in ["bin/python3", "bin/python3.12", "bin/python"] {
+        let p = home_dir.join(rel);
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// Resolve a working Python 3 interpreter for PTC without ever silently faking Standard mode.
+///
+/// Resolution priority:
+/// 1. System/container Python 3 (`configured` and standard paths) so container packages (`numpy`,
+///    `pytest`, project venvs) remain directly importable with zero extraction cost.
+/// 2. Compile-time embedded static musl CPython 3.12 (`DSH_RL_EMBED_PYTHON_ARCHIVE`) extracted
+///    once to a content-addressed temp cache — works 100% offline in minimal/scratch containers.
+/// 3. External standalone archive at `DSH_RL_PYTHON_ARCHIVE` or `<exe_dir>/python-standalone.tar.zst`.
+pub fn ensure_python_bin(configured: &str, cache_root: Option<&Path>) -> Result<ResolvedPython> {
+    if let Some(sys_bin) = resolve_python_bin(configured) {
+        return Ok(ResolvedPython {
+            bin: sys_bin,
+            python_home: None,
+            source: "system",
+        });
+    }
+
+    let cache = cache_root
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+
+    if let Some(bytes) = EMBEDDED_PYTHON_TAR_ZST {
+        return extract_python_archive(bytes, &cache);
+    }
+
+    let mut archive_candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(env_archive) = std::env::var("DSH_RL_PYTHON_ARCHIVE")
+        && !env_archive.trim().is_empty()
+    {
+        archive_candidates.push(PathBuf::from(env_archive.trim()));
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        archive_candidates.push(dir.join("python-standalone.tar.zst"));
+        archive_candidates.push(dir.join("python-3.12-static-musl.tar.zst"));
+    }
+    for cand in archive_candidates {
+        if cand.is_file() {
+            let bytes = std::fs::read(&cand)
+                .with_context(|| format!("failed to read standalone python archive {:?}", cand))?;
+            return extract_python_archive(&bytes, &cache);
+        }
+    }
+
+    bail!(
+        "PTC requires Python 3, but {:?} was not found in the container and this `dsh-rl` binary \
+         has no embedded standalone Python runtime. Build with `DSH_RL_EMBED_PYTHON_ARCHIVE=...` \
+         (see `scripts/fetch-embedded-python.sh`) or place `python-standalone.tar.zst` beside `dsh-rl`.",
+        configured
+    )
+}
+
 impl Default for PtcConfig {
     fn default() -> Self {
         Self {
             python_bin: "python3".to_string(),
-            timeout_ms: 30_000,
-            max_output_bytes: 65_536,
+            timeout_ms: 180_000,
+            max_output_bytes: 262_144,
             max_tool_calls_per_exec: 64,
         }
     }
@@ -281,6 +596,8 @@ struct PtcWorker {
 impl PtcWorker {
     async fn spawn(
         python_bin: &str,
+        python_home: Option<&Path>,
+        primary_args_json: &str,
         cwd: &Path,
         env: &HashMap<String, String>,
     ) -> Result<Self> {
@@ -300,6 +617,10 @@ impl PtcWorker {
         for (k, v) in env {
             cmd.env(k, v);
         }
+        if let Some(home) = python_home {
+            cmd.env("PYTHONHOME", home);
+        }
+        cmd.env("DSH_PTC_PRIMARY_ARGS", primary_args_json);
 
         let mut child = cmd
             .spawn()
@@ -391,17 +712,62 @@ type WorkerPool = Arc<Mutex<HashMap<String, WorkerSlot>>>;
 /// Persistent Programmatic Tool Calling (`run_code`) tool.
 pub struct PtcTool {
     config: PtcConfig,
+    python_home: Option<PathBuf>,
     registry: RegistryHandle,
     workers: WorkerPool,
 }
 
 impl PtcTool {
     pub fn new(config: PtcConfig, registry: RegistryHandle) -> Self {
+        Self::with_python_home(config, None, registry)
+    }
+
+    pub fn with_python_home(
+        config: PtcConfig,
+        python_home: Option<PathBuf>,
+        registry: RegistryHandle,
+    ) -> Self {
         Self {
             config,
+            python_home,
             registry,
             workers: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    fn build_primary_args_json(&self) -> String {
+        let mut map = serde_json::Map::new();
+        if let Some(registry) = self.registry.upgrade() {
+            for def in registry.all_tool_definitions() {
+                if def.name == "run_code" {
+                    continue;
+                }
+                let props = def.parameters.get("properties").and_then(|v| v.as_object());
+                let first_req = def
+                    .parameters
+                    .get("required")
+                    .and_then(|v| v.as_array())
+                    .and_then(|arr| arr.first())
+                    .and_then(|v| v.as_str());
+                let chosen = first_req.or_else(|| {
+                    props.and_then(|p| {
+                        (p.len() == 1).then(|| p.keys().next().map(|s| s.as_str())).flatten()
+                    })
+                });
+                if let Some(param_name) = chosen {
+                    let is_str = props
+                        .and_then(|p| p.get(param_name))
+                        .and_then(|s| s.get("type"))
+                        .and_then(|t| t.as_str())
+                        .map(|t| t == "string")
+                        .unwrap_or(true);
+                    if is_str {
+                        map.insert(def.name, Value::String(param_name.to_string()));
+                    }
+                }
+            }
+        }
+        Value::Object(map).to_string()
     }
 
     async fn session_slot(&self, session_id: &str) -> Arc<Mutex<Option<PtcWorker>>> {
@@ -445,6 +811,15 @@ impl PtcTool {
         tool_name: &str,
         tool_args: Value,
     ) -> Value {
+        Self::invoke_host_tool_with(&self.registry, ctx, tool_name, tool_args).await
+    }
+
+    async fn invoke_host_tool_with(
+        registry_handle: &RegistryHandle,
+        ctx: &ToolContext,
+        tool_name: &str,
+        tool_args: Value,
+    ) -> Value {
         if tool_name == "run_code" {
             return json!({
                 "op": "tool_result",
@@ -453,7 +828,7 @@ impl PtcTool {
                 "metadata": null,
             });
         }
-        let Some(registry) = self.registry.upgrade() else {
+        let Some(registry) = registry_handle.upgrade() else {
             return json!({
                 "op": "tool_result",
                 "content": "Plugin registry is unavailable for call_tool.",
@@ -558,10 +933,13 @@ impl PtcTool {
             content: combined,
             is_error: error.is_some(),
             metadata: Some(json!({
-                "stdout": stdout,
-                "stderr": stderr,
-                "result": result,
-                "error": error,
+                "stdout_bytes": stdout.len(),
+                "stderr_bytes": stderr.len(),
+                "has_result": !result.is_null(),
+                "error": error.map(|e| {
+                    let tail = e.lines().last().unwrap_or(e);
+                    if tail.len() > 240 { &tail[..240] } else { tail }
+                }),
                 "tool_calls": tool_calls_made,
                 "truncated": truncated,
             })),
@@ -660,7 +1038,15 @@ impl Tool for PtcTool {
             if let Some(mut dead) = guard.take() {
                 dead.terminate().await;
             }
-            let fresh = PtcWorker::spawn(&self.config.python_bin, &ctx.cwd, &ctx.env).await?;
+            let primary_args = self.build_primary_args_json();
+            let fresh = PtcWorker::spawn(
+                &self.config.python_bin,
+                self.python_home.as_deref(),
+                &primary_args,
+                &ctx.cwd,
+                &ctx.env,
+            )
+            .await?;
             *guard = Some(fresh);
         }
 
@@ -819,6 +1205,75 @@ impl Tool for PtcTool {
                             broken.terminate().await;
                         }
                         bail!("failed to send tool_result to PTC worker: {err}");
+                    }
+                }
+                Some("tool_call_batch") => {
+                    // Deadline clock is PAUSED while parallel host Rust tools execute.
+                    let calls = msg
+                        .get("calls")
+                        .and_then(|v| v.as_array())
+                        .cloned()
+                        .unwrap_or_default();
+                    let mut results: Vec<Value> = vec![Value::Null; calls.len()];
+                    let mut join_set = tokio::task::JoinSet::new();
+                    for (idx, entry) in calls.into_iter().enumerate() {
+                        tool_calls_made += 1;
+                        if tool_calls_made > self.config.max_tool_calls_per_exec {
+                            results[idx] = json!({
+                                "content": format!(
+                                    "Exceeded maximum {} call_tool invocations in a single run_code call.",
+                                    self.config.max_tool_calls_per_exec
+                                ),
+                                "is_error": true,
+                                "metadata": null,
+                            });
+                            continue;
+                        }
+                        let tool_name = entry
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let tool_args = entry
+                            .get("args")
+                            .cloned()
+                            .unwrap_or_else(|| Value::Object(Default::default()));
+                        let registry_handle = self.registry.clone();
+                        let ctx_clone = ctx.clone();
+                        join_set.spawn(async move {
+                            let res =
+                                Self::invoke_host_tool_with(&registry_handle, &ctx_clone, &tool_name, tool_args)
+                                    .await;
+                            (idx, res)
+                        });
+                    }
+                    while let Some(joined) = join_set.join_next().await {
+                        match joined {
+                            Ok((idx, frame)) => {
+                                results[idx] = json!({
+                                    "content": frame.get("content").cloned().unwrap_or(Value::String(String::new())),
+                                    "is_error": frame.get("is_error").cloned().unwrap_or(Value::Bool(false)),
+                                    "metadata": frame.get("metadata").cloned().unwrap_or(Value::Null),
+                                });
+                            }
+                            Err(err) => {
+                                tracing::warn!("PTC batch_tools task join error: {err}");
+                            }
+                        }
+                    }
+                    let response_frame = json!({
+                        "op": "tool_results",
+                        "results": results,
+                    });
+                    let send_res = {
+                        let worker = guard.as_mut().expect("worker alive for tool_results");
+                        worker.send_json(&response_frame).await
+                    };
+                    if let Err(err) = send_res {
+                        if let Some(mut broken) = guard.take() {
+                            broken.terminate().await;
+                        }
+                        bail!("failed to send tool_results to PTC worker: {err}");
                     }
                 }
                 other => {
@@ -1156,6 +1611,98 @@ mod tests {
         assert!(res.content.contains("echo:hi"));
         assert!(res.content.contains("True Denied by deny_echo: blocked by test hook"));
 
+        ptc.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn batch_tools_runs_host_calls_concurrently_preserving_order() {
+        let dir = tempdir().unwrap();
+        let handle = RegistryHandle::new();
+        let ptc = Arc::new(PtcTool::new(PtcConfig::default(), handle.clone()));
+        let mut reg = PluginRegistry::new();
+        reg.register_tool(Arc::new(MockAddTool));
+        reg.register_tool(Arc::new(SlowTool { delay_ms: 150 }));
+        reg.register_tool(ptc.clone());
+        let reg = Arc::new(reg);
+        handle.bind(&reg);
+
+        let ctx = make_ctx(dir.path(), "ptc-batch");
+        let started = Instant::now();
+        let res = ptc
+            .execute(
+                &ctx,
+                json!({
+                    "code": "out = batch_tools([('slow_tool', {}), ('mock_add', {'a': 3, 'b': 4}), ('slow_tool', {})])\nprint([x['content'] for x in out])"
+                }),
+            )
+            .await
+            .unwrap();
+        let elapsed = started.elapsed();
+        assert!(!res.is_error, "batch_tools error: {}", res.content);
+        assert_eq!(res.content.trim(), "['slow-done', '7', 'slow-done']");
+        assert!(
+            elapsed < Duration::from_millis(280),
+            "expected concurrent execution (<280ms), took {:?}",
+            elapsed
+        );
+        ptc.shutdown_all().await;
+    }
+
+    #[test]
+    fn resolve_python_bin_rejects_missing_and_finds_python3() {
+        assert!(resolve_python_bin("__definitely_missing_python_bin_xyz__").is_none());
+        assert!(resolve_python_bin("python3").is_some());
+    }
+
+    #[tokio::test]
+    async fn ptc_supports_from_tools_import_positional_str_and_metadata_key_lookup() {
+        struct EchoStrTool;
+        #[async_trait]
+        impl Tool for EchoStrTool {
+            fn definition(&self) -> ToolDefinition {
+                ToolDefinition {
+                    name: "echo_str".into(),
+                    description: "Echo string".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": { "input": { "type": "string" } },
+                        "required": ["input"]
+                    }),
+                }
+            }
+            async fn execute(&self, _ctx: &ToolContext, args: Value) -> Result<ToolResult> {
+                let s = args.get("input").and_then(|v| v.as_str()).unwrap_or("");
+                Ok(ToolResult {
+                    call_id: String::new(),
+                    name: "echo_str".into(),
+                    content: format!("got:{s}"),
+                    is_error: false,
+                    metadata: Some(json!({ "exit_code": 0, "timed_out": false })),
+                })
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let handle = RegistryHandle::new();
+        let ptc = Arc::new(PtcTool::new(PtcConfig::default(), handle.clone()));
+        let mut reg = PluginRegistry::new();
+        reg.register_tool(Arc::new(EchoStrTool));
+        reg.register_tool(ptc.clone());
+        let reg = Arc::new(reg);
+        handle.bind(&reg);
+
+        let ctx = make_ctx(dir.path(), "ptc-ergonomics");
+        let res = ptc
+            .execute(
+                &ctx,
+                json!({
+                    "code": "from tools import echo_str\nr = echo_str('hello-pos')\nprint(r['content'], r['exit_code'], r['timed_out'], 'exit_code' in r, r.get('exit_code'))"
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(!res.is_error, "ergonomics error: {}", res.content);
+        assert_eq!(res.content.trim(), "got:hello-pos 0 False True 0");
         ptc.shutdown_all().await;
     }
 }

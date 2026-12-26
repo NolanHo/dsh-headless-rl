@@ -20,6 +20,8 @@ pub enum ConstitutionProfile {
     /// Compact (< 4 KiB) headless RL engineering constitution (`rl`).
     #[default]
     Rl,
+    /// Pure-PTC-native engineering constitution aligned with `run_code` / `tools.<name>(...)` (`ptc`).
+    Ptc,
     /// Production `dsh-kagari` single-layer operating constitution (`kagari`).
     Kagari,
     /// Ultra-concise 5-bullet core engineering discipline (`minimal`, ~500 B).
@@ -30,10 +32,11 @@ impl ConstitutionProfile {
     pub fn parse(raw: &str) -> Result<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "rl" | "kagari_rl" | "kagari-rl" => Ok(Self::Rl),
+            "ptc" | "pure_ptc" | "pure-ptc" => Ok(Self::Ptc),
             "kagari" | "prod" | "production" | "full" => Ok(Self::Kagari),
             "minimal" | "min" | "short" => Ok(Self::Minimal),
             other => bail!(
-                "unknown constitution profile {:?}; valid profiles: rl, kagari, minimal",
+                "unknown constitution profile {:?}; valid profiles: rl, ptc, kagari, minimal",
                 other
             ),
         }
@@ -42,6 +45,7 @@ impl ConstitutionProfile {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Rl => "rl",
+            Self::Ptc => "ptc",
             Self::Kagari => "kagari",
             Self::Minimal => "minimal",
         }
@@ -109,6 +113,61 @@ const RL_SECTIONS: &[(&str, &str)] = &[
             "## Lossless evidence recall\n\n",
             "- When large tool output is packed into an ObservationPack (`obs_*`), retrieve exact slices with `obs_recall({ id, offset })` rather than re-running expensive commands.\n",
             "- Avoid re-reading unchanged files or repeating identical failing commands without changing state or inputs."
+        ),
+    ),
+];
+
+const PTC_HEADER: &str = concat!(
+    "# kagari PTC engineering constitution\n\n",
+    "Autonomous headless engineering rules for Programmatic Tool Calling (`run_code`). Host-enforced policy (sandbox, permissions, tool schemas) overrides prose."
+);
+
+const PTC_SECTIONS: &[(&str, &str)] = &[
+    (
+        "ptc_execution",
+        concat!(
+            "## Programmatic batching & Python discipline\n\n",
+            "- Batch independent inspections, reads, searches, and checks inside one `run_code` script (or `batch_tools([...])` for concurrent host tool calls) and filter large outputs in Python before `print(...)`.\n",
+            "- Pass Python keyword arguments with `=` (e.g. `tools.bash(command=\"...\", timeout_ms=60000)`), never JSON colons.\n",
+            "- Prefer `tools.bash(command=\"...\")` for builds and test suites because host tool calls pause the Python timeout clock, whereas direct `subprocess.run` or `time.sleep` consumes Python timeout budget."
+        ),
+    ),
+    (
+        "spec_completeness",
+        concat!(
+            "## Spec & contract completeness\n\n",
+            "- Before coding, enumerate all invariants, boundary regimes, error paths, data formats, and coupled constraints from the prompt and codebase.\n",
+            "- Inspect actual state and run real commands before judging; fix root causes rather than masking symptoms.\n",
+            "- Never modify, weaken, skip, or relax existing tests, fixtures, or assertions to force a pass.\n",
+            "- Make precise, minimal file edits via `tools.edit(...)`, `tools.apply_patch(...)`, or clean verified Python file writes, and inspect `git diff` afterward."
+        ),
+    ),
+    (
+        "rigorous_verification",
+        concat!(
+            "## Rigorous verification\n\n",
+            "- Never stop at happy-path-only checks or ad-hoc snippets; run the project's actual build and full relevant test suite before finishing.\n",
+            "- Write targeted edge-case, negative, boundary, and round-trip tests for parsers, state machines, protocols, and serializers.\n",
+            "- For optimization or algorithmic tasks, benchmark against baseline inputs while verifying exact output equivalence.\n",
+            "- Break debug spirals: after three consecutive failed edits on the same error, stop editing, re-read the failing contract, and isolate the violated assumption.\n",
+            "- Report only directly observed command results and changed state; separate verified behavior from unverified or incomplete items."
+        ),
+    ),
+    (
+        "process_hygiene",
+        concat!(
+            "## Process & resource hygiene\n\n",
+            "- Run commands non-interactively with explicit timeouts; use `tools.job_output(job_id=..., wait=True)` instead of `time.sleep` busy-polling.\n",
+            "- Never run `pkill`, `killall`, pattern-based kills, fork bombs (such as `xargs -P96`), `rm -rf /`, `chmod -R 777 /`, or broad `/tmp/*` wipes; terminate verified PIDs directly.\n",
+            "- Keep temporary artifacts in a task-owned directory and clean up temporary test files before finishing (leave required persistent services running when the task asks for a live daemon)."
+        ),
+    ),
+    (
+        "lossless_recall",
+        concat!(
+            "## Lossless evidence recall\n\n",
+            "- When large output is archived into an ObservationPack (`obs_*`), retrieve exact slices via `tools.obs_recall(id=..., offset=0)` rather than re-running expensive commands.\n",
+            "- Store reusable inspection results in persistent REPL variables instead of re-reading unchanged files."
         ),
     ),
 ];
@@ -242,6 +301,7 @@ pub fn render_constitution(cfg: &ConstitutionConfig) -> Option<String> {
         .collect();
     let (header, sections) = match cfg.profile {
         ConstitutionProfile::Rl => (RL_HEADER, RL_SECTIONS),
+        ConstitutionProfile::Ptc => (PTC_HEADER, PTC_SECTIONS),
         ConstitutionProfile::Kagari => (KAGARI_HEADER, KAGARI_SECTIONS),
         ConstitutionProfile::Minimal => (MINIMAL_HEADER, MINIMAL_SECTIONS),
     };
@@ -616,6 +676,18 @@ mod tests {
         .unwrap();
         assert!(dropped.contains("## Evidence and honesty"));
         assert!(!dropped.contains("## Persistence and budget"));
+
+        let ptc = render_constitution(&ConstitutionConfig {
+            profile: ConstitutionProfile::Ptc,
+            disabled_sections: Vec::new(),
+        })
+        .unwrap();
+        assert_eq!(ConstitutionProfile::parse("ptc").unwrap(), ConstitutionProfile::Ptc);
+        assert!(ptc.len() <= 4096);
+        assert!(ptc.contains("batch_tools"));
+        assert!(ptc.contains("tools.bash(command="));
+        assert!(!ptc.contains("{ job_id:"));
+        assert!(!ptc.contains("{ id:"));
     }
 
     #[tokio::test]
