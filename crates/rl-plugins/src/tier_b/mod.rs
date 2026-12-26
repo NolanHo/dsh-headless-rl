@@ -20,7 +20,7 @@ pub use mcp::{
     McpCallResult, McpClient, McpProxyTool, McpServerConfig, McpToolInfo, McpTransport,
     register_mcp_servers,
 };
-pub use ptc::{PtcConfig, PtcTool};
+pub use ptc::{PtcConfig, PtcMode, PtcPromptSection, PtcTool};
 pub use skills::{SkillEntry, SkillTool, SkillsCatalog, SkillsConfig, SkillsPromptSection};
 
 fn default_true() -> bool {
@@ -34,6 +34,9 @@ pub struct TierBConfig {
     /// Register the `run_code` Programmatic Tool Calling persistent Python REPL.
     #[serde(default = "default_true")]
     pub enable_ptc: bool,
+    /// PTC surface mode: `off`, `hybrid` (coexists with direct tools), or `pure` (`run_code` only).
+    #[serde(default)]
+    pub ptc_mode: PtcMode,
     #[serde(default)]
     pub ptc: PtcConfig,
     /// Enable filesystem `SKILL.md` scanning and `skill` tool when `skills.roots` is non-empty.
@@ -59,6 +62,7 @@ impl Default for TierBConfig {
     fn default() -> Self {
         Self {
             enable_ptc: true,
+            ptc_mode: PtcMode::Off,
             ptc: PtcConfig::default(),
             enable_skills: true,
             skills: SkillsConfig::default(),
@@ -97,9 +101,20 @@ pub async fn register_tier_b(
     registry_handle: RegistryHandle,
     cfg: TierBConfig,
 ) -> Result<TierBHandles> {
-    let ptc = if cfg.enable_ptc {
-        let tool = Arc::new(PtcTool::new(cfg.ptc, registry_handle));
+    let effective_ptc_mode = if cfg.ptc_mode != PtcMode::Off {
+        cfg.ptc_mode
+    } else if cfg.enable_ptc {
+        PtcMode::Hybrid
+    } else {
+        PtcMode::Off
+    };
+    let ptc = if effective_ptc_mode != PtcMode::Off {
+        let tool = Arc::new(PtcTool::new(cfg.ptc, registry_handle.clone()));
         registry.register_tool(tool.clone());
+        if effective_ptc_mode == PtcMode::Pure {
+            registry.register_prompt_section(Arc::new(PtcPromptSection::new(registry_handle)));
+            registry.set_exposed_tools_allowlist(["run_code".to_string()]);
+        }
         Some(tool)
     } else {
         None

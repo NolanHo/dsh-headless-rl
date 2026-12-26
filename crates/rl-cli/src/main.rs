@@ -23,7 +23,7 @@ use rl_core::{
     reconstruct_messages_from_events,
 };
 use rl_llm::{LlmClient, OpenAiCompatClient, OpenAiCompatClientOptions, UpstreamRetryConfig};
-use rl_plugins::tier_b::McpServerConfig;
+use rl_plugins::tier_b::{McpServerConfig, PtcMode};
 use rl_plugins::{
     ConstitutionConfig, ConstitutionProfile, EfficiencyLedger, PLUGIN_CATALOG, PluginSwitchSet,
     SolPiConfig, TierAConfig, TierBConfig, TierBHandles, parse_plugins_config_json,
@@ -191,6 +191,10 @@ struct SharedEndpointArgs {
     /// Opt-in: block local detached processes (`nohup`/`disown`/`setsid`) in `admission` (default: false).
     #[arg(long, env = "DSH_RL_BLOCK_DETACHED_PROCESS", default_value_t = false)]
     block_detached_process: bool,
+
+    /// Programmatic Tool Calling mode: `off` (standard tools), `hybrid` (`run_code` + direct tools), or `pure` (`run_code`-only surface wrapping host tools).
+    #[arg(long, env = "DSH_RL_PTC_MODE", default_value = "off")]
+    ptc_mode: String,
 }
 
 #[derive(Subcommand, Debug)]
@@ -602,12 +606,16 @@ fn resolve_plugin_switches(
     rpc_enable: &[String],
 ) -> Result<PluginSwitchSet> {
     let mut switches = PluginSwitchSet::default();
+    let parsed_ptc_mode = PtcMode::parse(&defaults.ptc_mode)?;
     switches.apply_tier_flags(
         enable_tier_a.unwrap_or(!defaults.disable_tier_a),
         enable_tier_b.unwrap_or(!defaults.disable_tier_b),
         enable_sol_pi.unwrap_or(!defaults.disable_sol_pi),
         hybrid_ptc.or(defaults.no_hybrid_ptc.then_some(false)),
     );
+    if parsed_ptc_mode != PtcMode::Off {
+        switches.ptc = true;
+    }
     let file_map = load_plugins_config(defaults.plugins_config.as_deref())?;
     switches.apply_overrides(&file_map, &defaults.disable_plugins, &defaults.enable_plugins)?;
     switches.apply_overrides(rpc_plugins, rpc_disable, rpc_enable)?;
@@ -658,6 +666,7 @@ async fn build_episode_runtime(
     obs_pack_threshold_bytes: Option<usize>,
     obs_pack_full_sends: Option<u32>,
     spill_threshold_chars: Option<usize>,
+    ptc_mode: PtcMode,
     constitution: ConstitutionConfig,
     ledger_path: Option<PathBuf>,
     scratch_dir: PathBuf,
@@ -725,6 +734,7 @@ async fn build_episode_runtime(
 
     let mut tb_cfg = TierBConfig {
         mcp_servers,
+        ptc_mode,
         ..Default::default()
     };
     tb_cfg.skills.roots = skill_roots;
@@ -960,6 +970,7 @@ async fn handle_rpc_request(
                     defaults.obs_pack_threshold_bytes,
                     defaults.obs_pack_full_sends,
                     defaults.spill_threshold_chars,
+                    PtcMode::parse(&defaults.ptc_mode)?,
                     ConstitutionConfig {
                         profile: ConstitutionProfile::parse(&defaults.constitution_profile)?,
                         disabled_sections: defaults.disable_constitution_sections.clone(),
@@ -1291,6 +1302,7 @@ async fn main() -> Result<()> {
                 endpoint.obs_pack_threshold_bytes,
                 endpoint.obs_pack_full_sends,
                 endpoint.spill_threshold_chars,
+                PtcMode::parse(&endpoint.ptc_mode)?,
                 ConstitutionConfig {
                     profile: ConstitutionProfile::parse(&endpoint.constitution_profile)?,
                     disabled_sections: endpoint.disable_constitution_sections.clone(),
@@ -1463,6 +1475,7 @@ async fn main() -> Result<()> {
                         ep.obs_pack_threshold_bytes,
                         ep.obs_pack_full_sends,
                         ep.spill_threshold_chars,
+                        PtcMode::parse(&ep.ptc_mode)?,
                         ConstitutionConfig {
                             profile: ConstitutionProfile::parse(&ep.constitution_profile)?,
                             disabled_sections: ep.disable_constitution_sections.clone(),
@@ -1619,6 +1632,7 @@ async fn main() -> Result<()> {
                         ep.obs_pack_threshold_bytes,
                         ep.obs_pack_full_sends,
                         ep.spill_threshold_chars,
+                        PtcMode::parse(&ep.ptc_mode)?,
                         ConstitutionConfig {
                             profile: ConstitutionProfile::parse(&ep.constitution_profile)?,
                             disabled_sections: ep.disable_constitution_sections.clone(),

@@ -16,8 +16,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
-use rl_core::{RegistryHandle, Tool, ToolContext};
-use rl_protocol::{ToolDefinition, ToolResult};
+use rl_core::{PromptSection, RegistryHandle, Tool, ToolContext};
+use rl_protocol::{ToolCall, ToolDefinition, ToolResult};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -142,6 +142,110 @@ for _raw in _PROTO_IN:
         "error": _error,
     })
 "#;
+
+/// Programmatic Tool Calling mode controlling tool exposure and prompt guidance.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PtcMode {
+    /// Standard tool-calling mode (`run_code` disabled).
+    #[default]
+    Off,
+    /// Hybrid mode: `run_code` exposed alongside all standard workspace tools.
+    Hybrid,
+    /// Pure PTC mode: only `run_code` is exposed to the model; all sibling tools remain
+    /// registered and callable inside Python via `tools.<name>(...)`, documented in `<ptc_tools>`.
+    Pure,
+}
+
+impl PtcMode {
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" | "standard" | "disabled" => Ok(Self::Off),
+            "hybrid" => Ok(Self::Hybrid),
+            "pure" | "primary" | "ptc" | "only" => Ok(Self::Pure),
+            other => bail!("unknown ptc mode {:?}; valid modes: off, hybrid, pure", other),
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Hybrid => "hybrid",
+            Self::Pure => "pure",
+        }
+    }
+}
+
+/// System prompt section listing all host tools callable inside `run_code` via `tools.<name>(...)`.
+pub struct PtcPromptSection {
+    registry: RegistryHandle,
+}
+
+impl PtcPromptSection {
+    pub fn new(registry: RegistryHandle) -> Self {
+        Self { registry }
+    }
+}
+
+impl PromptSection for PtcPromptSection {
+    fn id(&self) -> &str {
+        "ptc_tools"
+    }
+
+    fn order(&self) -> i32 {
+        5
+    }
+
+    fn render(&self, _ctx: &ToolContext) -> Option<String> {
+        let registry = self.registry.upgrade()?;
+        let defs = registry.all_tool_definitions();
+        let mut lines = vec![
+            "# Programmatic Tool Calling (`run_code`)".to_string(),
+            String::new(),
+            "You operate in pure Programmatic Tool Calling (PTC) mode. Execute Python code via `run_code` in a persistent REPL session where variables, imports, and helpers persist across calls.".to_string(),
+            "- Call host workspace tools from Python via `tools.<name>(**kwargs)` (returns `{\"content\": str, \"is_error\": bool, \"metadata\": ...}`).".to_string(),
+            "- Batch independent inspections, file reads, searches, and checks inside one Python script instead of single-step round-trips.".to_string(),
+            "- Filter and summarize large outputs in Python before calling `print(...)` / `inspect(...)` to keep context compact.".to_string(),
+            String::new(),
+            "## Callable host tools (`tools.<name>(...)`)".to_string(),
+        ];
+        for def in defs {
+            if def.name == "run_code" {
+                continue;
+            }
+            let req: Vec<String> = def
+                .parameters
+                .get("required")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let props = def
+                .parameters
+                .get("properties")
+                .and_then(|v| v.as_object())
+                .map(|obj| {
+                    obj.keys()
+                        .map(|k| {
+                            if req.iter().any(|r| r == k) {
+                                format!("{k}*")
+                            } else {
+                                k.clone()
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default();
+            let desc = def.description.lines().next().unwrap_or("").trim();
+            lines.push(format!("- `tools.{}({props})`: {desc}", def.name));
+        }
+        Some(lines.join("\n"))
+    }
+}
 
 /// Configuration for the Programmatic Tool Calling (`run_code`) Python REPL.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -365,7 +469,31 @@ impl PtcTool {
                 "metadata": null,
             });
         };
-        match tool.execute(ctx, tool_args).await {
+        let mut call = ToolCall {
+            id: format!("ptc-{}-{}", ctx.step, tool_name),
+            name: tool_name.to_string(),
+            arguments: tool_args,
+        };
+        match registry.run_pre_tool_hooks(ctx, &mut call).await {
+            Ok(Some(denied)) => {
+                return json!({
+                    "op": "tool_result",
+                    "content": denied.content,
+                    "is_error": true,
+                    "metadata": denied.metadata,
+                });
+            }
+            Err(err) => {
+                return json!({
+                    "op": "tool_result",
+                    "content": format!("Pre-tool hook error: {err}"),
+                    "is_error": true,
+                    "metadata": null,
+                });
+            }
+            Ok(None) => {}
+        }
+        match tool.execute(ctx, call.arguments).await {
             Ok(res) => json!({
                 "op": "tool_result",
                 "content": res.content,
@@ -941,6 +1069,92 @@ mod tests {
             .unwrap();
         assert!(!recovered.is_error, "recovery failed: {}", recovered.content);
         assert_eq!(recovered.content.trim(), "recovered");
+
+        ptc.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn pure_ptc_mode_hides_direct_tools_renders_catalog_and_enforces_pre_tool_hooks() {
+        use rl_core::{PreToolDecision, PreToolHook};
+
+        struct EchoTool;
+        #[async_trait]
+        impl Tool for EchoTool {
+            fn definition(&self) -> ToolDefinition {
+                ToolDefinition {
+                    name: "echo".into(),
+                    description: "Echo message".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": { "msg": { "type": "string" } }
+                    }),
+                }
+            }
+            async fn execute(&self, _ctx: &ToolContext, args: Value) -> Result<ToolResult> {
+                let msg = args.get("msg").and_then(|v| v.as_str()).unwrap_or("");
+                Ok(ToolResult {
+                    call_id: String::new(),
+                    name: "echo".into(),
+                    content: format!("echo:{msg}"),
+                    is_error: false,
+                    metadata: None,
+                })
+            }
+        }
+
+        struct DenyEchoHook;
+        #[async_trait]
+        impl PreToolHook for DenyEchoHook {
+            fn id(&self) -> &str {
+                "deny_echo"
+            }
+            async fn before_tool(
+                &self,
+                _ctx: &ToolContext,
+                call: &ToolCall,
+            ) -> Result<PreToolDecision> {
+                if call.name == "echo" && call.arguments.get("msg").and_then(|v| v.as_str()) == Some("forbidden") {
+                    return Ok(PreToolDecision::Deny {
+                        reason: "blocked by test hook".into(),
+                    });
+                }
+                Ok(PreToolDecision::Allow)
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let handle = RegistryHandle::new();
+        let mut reg = PluginRegistry::new();
+        reg.register_tool(Arc::new(EchoTool));
+        reg.register_pre_tool(Arc::new(DenyEchoHook));
+        let ptc = Arc::new(PtcTool::new(PtcConfig::default(), handle.clone()));
+        reg.register_tool(ptc.clone());
+        reg.register_prompt_section(Arc::new(PtcPromptSection::new(handle.clone())));
+        reg.set_exposed_tools_allowlist(["run_code".to_string()]);
+        let reg = Arc::new(reg);
+        handle.bind(&reg);
+
+        // Only `run_code` is exposed to the model, while `echo` stays registered internally.
+        let exposed: Vec<String> = reg.tool_definitions().into_iter().map(|d| d.name).collect();
+        assert_eq!(exposed, vec!["run_code".to_string()]);
+        assert_eq!(reg.all_tool_definitions().len(), 2);
+
+        let ctx = make_ctx(dir.path(), "ptc-pure");
+        let sys = reg.assemble_system_prompt("Base.", &ctx);
+        assert!(sys.contains("tools.echo(msg)"));
+
+        let res = ptc
+            .execute(
+                &ctx,
+                json!({
+                    "code": "ok = tools.echo(msg='hi')\nblocked = tools.echo(msg='forbidden')\nprint(ok['content'], '|', blocked['is_error'], blocked['content'])"
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(!res.is_error, "unexpected error: {}", res.content);
+        assert!(res.content.contains("echo:hi"));
+        assert!(res.content.contains("True Denied by deny_echo: blocked by test hook"));
 
         ptc.shutdown_all().await;
     }

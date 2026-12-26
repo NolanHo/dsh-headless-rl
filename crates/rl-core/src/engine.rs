@@ -1,6 +1,6 @@
 //! Deterministic AgentLoop state machine, static plugin registry, and seq-level Trajectory Fork.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Instant;
@@ -46,6 +46,7 @@ impl RegistryHandle {
 pub struct PluginRegistry {
     tools: Vec<Arc<dyn Tool>>,
     tool_index: HashMap<String, usize>,
+    exposed_tools_allowlist: Option<BTreeSet<String>>,
     prompt_sections: Vec<Arc<dyn PromptSection>>,
     pre_step_hooks: Vec<Arc<dyn PreStepHook>>,
     pre_tool_hooks: Vec<Arc<dyn PreToolHook>>,
@@ -121,8 +122,27 @@ impl PluginRegistry {
         Ok(None)
     }
 
-    pub fn tool_definitions(&self) -> Vec<rl_protocol::ToolDefinition> {
+    /// Restrict model-facing tool definitions to `names` while keeping all registered
+    /// tools callable internally (e.g. via Pure-PTC `run_code` `tools.<name>(...)`).
+    pub fn set_exposed_tools_allowlist(&mut self, names: impl IntoIterator<Item = String>) {
+        self.exposed_tools_allowlist = Some(names.into_iter().collect());
+    }
+
+    /// Return all registered tool definitions regardless of model-facing allowlist filtering.
+    pub fn all_tool_definitions(&self) -> Vec<rl_protocol::ToolDefinition> {
         self.tools.iter().map(|t| t.definition()).collect()
+    }
+
+    pub fn tool_definitions(&self) -> Vec<rl_protocol::ToolDefinition> {
+        match &self.exposed_tools_allowlist {
+            None => self.tools.iter().map(|t| t.definition()).collect(),
+            Some(allowed) => self
+                .tools
+                .iter()
+                .map(|t| t.definition())
+                .filter(|d| allowed.contains(&d.name))
+                .collect(),
+        }
     }
 
     pub fn assemble_system_prompt(&self, base_prompt: &str, ctx: &ToolContext) -> String {
