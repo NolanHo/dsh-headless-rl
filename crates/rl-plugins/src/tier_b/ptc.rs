@@ -51,6 +51,8 @@ _PROTO_IN = sys.__stdin__
 _PREFIX = "__DSH_PTC_JSON__:"
 _MAX_CAPTURE_CHARS = 524288
 _PRIMARY_ARGS = json.loads(os.environ.pop("DSH_PTC_PRIMARY_ARGS", "{}") or "{}")
+if os.environ.pop("DSH_PTC_CLEAR_PYTHONHOME", "") == "1":
+    os.environ.pop("PYTHONHOME", None)
 
 def _send(obj):
     _PROTO_OUT.write(_PREFIX + json.dumps(obj, ensure_ascii=False, default=str) + "\n")
@@ -405,10 +407,14 @@ pub fn resolve_python_bin(configured: &str) -> Option<String> {
     if trimmed.is_empty() || trimmed == "python3" {
         for fallback in [
             "python",
+            "/opt/miniconda3/envs/testbed/bin/python",
+            "/opt/conda/envs/testbed/bin/python",
             "/usr/bin/python3",
             "/usr/local/bin/python3",
             "/opt/conda/bin/python3",
+            "/opt/conda/bin/python",
             "/opt/miniconda3/bin/python3",
+            "/opt/miniconda3/bin/python",
         ] {
             if !candidates.contains(&fallback) {
                 candidates.push(fallback);
@@ -621,6 +627,10 @@ impl PtcWorker {
         }
         if let Some(home) = python_home {
             cmd.env("PYTHONHOME", home);
+            // Clear PYTHONHOME inside the worker after CPython initializes so child
+            // `subprocess.run(["python", ...])` calls never inherit the embedded home
+            // and corrupt container conda/venv interpreters.
+            cmd.env("DSH_PTC_CLEAR_PYTHONHOME", "1");
         }
         cmd.env("DSH_PTC_PRIMARY_ARGS", primary_args_json);
 
