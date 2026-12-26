@@ -4,6 +4,7 @@
 //! - `mcp`: Async MCP (JSON-RPC 2.0) Stdio & Streamable-HTTP client and proxy tool registration.
 //! - `goal`: Headless goal-driven multi-round continuation (`goal` tool, prompt section, turn guard).
 
+pub mod fork_inspector;
 pub mod goal;
 pub mod mcp;
 pub mod ptc;
@@ -15,6 +16,7 @@ use anyhow::Result;
 use rl_core::{PluginRegistry, RegistryHandle};
 use serde::{Deserialize, Serialize};
 
+pub use fork_inspector::{ForkInspectorConfig, ForkInspectorPlugin, InspectorSessionStats};
 pub use goal::{GoalConfig, GoalPlugin, GoalPromptSection, GoalState, GoalTool, GoalTurnGuard};
 pub use mcp::{
     McpCallResult, McpClient, McpProxyTool, McpServerConfig, McpToolInfo, McpTransport,
@@ -59,6 +61,11 @@ pub struct TierBConfig {
     pub enable_goal: bool,
     #[serde(default)]
     pub goal: GoalConfig,
+    /// Opt-in: register prefix-shared read-only `ForkInspectorPlugin` turn guard.
+    #[serde(default)]
+    pub enable_fork_inspector: bool,
+    #[serde(default)]
+    pub fork_inspector: ForkInspectorConfig,
 }
 
 impl Default for TierBConfig {
@@ -73,6 +80,8 @@ impl Default for TierBConfig {
             mcp_servers: Vec::new(),
             enable_goal: true,
             goal: GoalConfig::default(),
+            enable_fork_inspector: false,
+            fork_inspector: ForkInspectorConfig::default(),
         }
     }
 }
@@ -84,6 +93,7 @@ pub struct TierBHandles {
     pub skills: Option<Arc<SkillsCatalog>>,
     pub mcp_clients: Vec<Arc<McpClient>>,
     pub goal: Option<Arc<GoalPlugin>>,
+    pub fork_inspector: Option<Arc<ForkInspectorPlugin>>,
 }
 
 impl TierBHandles {
@@ -128,7 +138,9 @@ pub async fn register_tier_b(
         ));
         registry.register_tool(tool.clone());
         if effective_ptc_mode == PtcMode::Pure {
-            registry.register_prompt_section(Arc::new(PtcPromptSection::new(registry_handle)));
+            registry.register_prompt_section(Arc::new(PtcPromptSection::new(
+                registry_handle.clone(),
+            )));
             registry.set_exposed_tools_allowlist(["run_code".to_string()]);
         }
         Some(tool)
@@ -161,11 +173,24 @@ pub async fn register_tier_b(
         None
     };
 
+    let fork_inspector = if cfg.enable_fork_inspector {
+        let inspector = Arc::new(ForkInspectorPlugin::new(
+            cfg.fork_inspector,
+            registry_handle,
+        ));
+        registry.register_pre_tool(inspector.clone());
+        registry.register_turn_guard(inspector.clone());
+        Some(inspector)
+    } else {
+        None
+    };
+
     Ok(TierBHandles {
         ptc,
         skills,
         mcp_clients,
         goal,
+        fork_inspector,
     })
 }
 

@@ -1,0 +1,616 @@
+//! Prefix-shared forked read-only inspector (`ForkInspectorPlugin` / `sidecar:inspector`).
+//!
+//! Hooks `TurnGuard::on_turn_end` to prevent premature task completion without allowing the
+//! agent to rubber-stamp its own `complete` call:
+//! - Clones the parent conversation prefix and tool schemas verbatim so vLLM/SGLang hits
+//!   ~95%+ KV-cache on the forked review call.
+//! - Uses a cost-minimizing read-only inspector prompt: fast-paths to `VERDICT: PASS` in
+//!   0 tool calls whenever the transcript already shows verified passing checks after the
+//!   final edit; only invokes bounded read-only checks (up to `max_inspector_steps`) when
+//!   critical evidence is missing or unverified.
+//! - Blocks mutating workspace tools (`write`, `edit`, `apply_patch`, `goal`, `todo_write`,
+//!   `subagent`) inside the inspector loop.
+//! - Fails open on timeout, error, or ambiguous verdict so rollouts never hang.
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use async_trait::async_trait;
+use rl_core::{
+    PreToolDecision, PreToolHook, RegistryHandle, ToolContext, TurnGuard, TurnGuardDecision,
+};
+use rl_llm::CompletionRequest;
+use rl_protocol::{ChatMessage, ToolCall};
+use serde::{Deserialize, Serialize};
+
+const MUTATING_TOOLS: &[&str] = &[
+    "write",
+    "edit",
+    "apply_patch",
+    "edit_and_run",
+    "goal",
+    "todo_write",
+    "subagent",
+    "wait_agent",
+    "job_kill",
+];
+
+/// Configuration for [`ForkInspectorPlugin`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ForkInspectorConfig {
+    /// Maximum number of `REJECT` continuation reviews per session (default: `2`).
+    pub max_reviews: u32,
+    /// Skip inspection on very short tasks (`ctx.step < min_steps`) to avoid hurting short tasks (default: `6`).
+    pub min_steps: u32,
+    /// Maximum LLM steps granted to one forked inspector review (default: `4`, i.e., at most 3 read-only checks + verdict).
+    pub max_inspector_steps: u32,
+    /// Maximum output tokens per inspector LLM call (default: `4096`).
+    pub max_inspector_tokens: u32,
+    /// Wall-clock timeout in milliseconds for one forked inspector review (default: `90_000`).
+    pub timeout_ms: u64,
+}
+
+impl Default for ForkInspectorConfig {
+    fn default() -> Self {
+        Self {
+            max_reviews: 2,
+            min_steps: 6,
+            max_inspector_steps: 4,
+            max_inspector_tokens: 4096,
+            timeout_ms: 90_000,
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct InspectorSessionStats {
+    pub reviews_run: u32,
+    pub passes: u32,
+    pub rejects: u32,
+    pub tool_calls: u32,
+    pub zero_tool_passes: u32,
+}
+
+/// Prefix-shared read-only `TurnGuard` inspector preventing premature task exits.
+pub struct ForkInspectorPlugin {
+    config: ForkInspectorConfig,
+    registry: RegistryHandle,
+    stats: Mutex<HashMap<String, InspectorSessionStats>>,
+}
+
+impl ForkInspectorPlugin {
+    pub fn new(config: ForkInspectorConfig, registry: RegistryHandle) -> Self {
+        Self {
+            config,
+            registry,
+            stats: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn session_stats(&self, session_id: &str) -> InspectorSessionStats {
+        self.stats
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn build_inspector_prompt(ptc_mode: bool, review_idx: u32, max_reviews: u32) -> String {
+        let ro_hint = if ptc_mode {
+            "If verification is genuinely missing, use `run_code` strictly for READ-ONLY inspection (e.g., `git status`, `git diff`, reading specific lines, or running one targeted read-only test/check). NEVER modify, create, or delete workspace files."
+        } else {
+            "If verification is genuinely missing, use strictly READ-ONLY inspection (`read`, `grep`, `glob`, or read-only `bash` checks like `git status`/`git diff`/one targeted test). NEVER modify, create, or delete workspace files."
+        };
+        format!(
+            concat!(
+                "[INDEPENDENT READ-ONLY COMPLETION AUDIT — review {}/{}]\n\n",
+                "You are an independent read-only verifier auditing whether the assistant above has genuinely satisfied EVERY requirement of the original user task before exiting.\n\n",
+                "Minimize verification cost:\n",
+                "1. FAST PATH (0 tool calls): First check the transcript already in your context. If the assistant ran the relevant build/test/benchmark suite AFTER its last code edit, observed clean passing output, and satisfied all explicit constraints and edge cases, immediately reply with `VERDICT: PASS` and a 1-line summary — do NOT re-run tests that already passed.\n",
+                "2. TARGETED CHECK (at most 1-3 quick read-only calls): {}\n",
+                "3. REJECT ONLY FOR CONCRETE GAPS: Reject only when (a) a real requirement/edge case from the prompt is unimplemented or contradicted, (b) code was edited after the last passing verification, (c) a claimed test/build/benchmark was never actually observed passing, (d) existing tests/assertions were weakened, or (e) temporary artifacts or broken state remain. Do NOT reject for style nitpicks or speculative refactoring.\n\n",
+                "End your final response with EXACTLY one of:\n",
+                "VERDICT: PASS\n",
+                "Summary: <1-line verified basis>\n\n",
+                "OR:\n",
+                "VERDICT: REJECT\n",
+                "Missing evidence / gaps:\n",
+                "- <concrete gap 1>\n",
+                "Next verification or fix:\n",
+                "- <specific actionable check or fix>"
+            ),
+            review_idx, max_reviews, ro_hint
+        )
+    }
+
+    fn parse_verdict(text: &str) -> Option<(bool, String)> {
+        let mut last_pass: Option<usize> = None;
+        let mut last_reject: Option<usize> = None;
+        for (idx, line) in text.lines().enumerate() {
+            let norm = line.trim().to_ascii_uppercase();
+            if norm.starts_with("VERDICT: PASS") || norm == "VERDICT:PASS" {
+                last_pass = Some(idx);
+            } else if norm.starts_with("VERDICT: REJECT") || norm == "VERDICT:REJECT" {
+                last_reject = Some(idx);
+            }
+        }
+        match (last_pass, last_reject) {
+            (Some(p), Some(r)) if r > p => {
+                let detail = text.lines().skip(r).collect::<Vec<_>>().join("\n");
+                Some((false, detail.trim().to_string()))
+            }
+            (Some(_), Some(_)) => Some((true, String::new())),
+            (None, Some(r)) => {
+                let detail = text.lines().skip(r).collect::<Vec<_>>().join("\n");
+                Some((false, detail.trim().to_string()))
+            }
+            (Some(_), None) => Some((true, String::new())),
+            (None, None) => None,
+        }
+    }
+
+    async fn run_review(
+        &self,
+        ctx: &ToolContext,
+        parent_messages: &[ChatMessage],
+        review_idx: u32,
+    ) -> Result<(bool, String, u32)> {
+        let Some(registry) = self.registry.upgrade() else {
+            return Ok((true, String::new(), 0));
+        };
+        let tool_defs = registry.tool_definitions();
+        let ptc_mode = tool_defs.len() == 1 && tool_defs[0].name == "run_code";
+
+        // Clone the exact parent conversation prefix so KV-cache hits ~95%+ on step 1.
+        let mut fork_messages = parent_messages.to_vec();
+        fork_messages.push(ChatMessage::user(Self::build_inspector_prompt(
+            ptc_mode,
+            review_idx,
+            self.config.max_reviews,
+        )));
+
+        let inspector_ctx = ToolContext {
+            session_id: format!("{}-inspector-{}", ctx.session_id, review_idx),
+            cwd: ctx.cwd.clone(),
+            scratch_dir: ctx.scratch_dir.join("inspector"),
+            step: 0,
+            delegation_depth: ctx.delegation_depth.saturating_add(1),
+            max_delegation_depth: ctx.max_delegation_depth,
+            backend: ctx.backend.clone(),
+            llm: ctx.llm.clone(),
+            model: ctx.model.clone(),
+            env: ctx.env.clone(),
+        };
+
+        let deadline = Instant::now() + Duration::from_millis(self.config.timeout_ms.max(5_000));
+        let max_steps = self.config.max_inspector_steps.max(1);
+        let mut tool_calls_used: u32 = 0;
+
+        for step in 1..=max_steps {
+            let now = Instant::now();
+            if now >= deadline {
+                tracing::warn!(
+                    session_id = %ctx.session_id,
+                    review_idx,
+                    "fork_inspector timed out; failing open"
+                );
+                return Ok((true, String::new(), tool_calls_used));
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let req = CompletionRequest {
+                model: ctx.model.clone(),
+                messages: fork_messages.clone(),
+                tools: tool_defs.clone(),
+                temperature: Some(0.0),
+                top_p: None,
+                max_tokens: Some(self.config.max_inspector_tokens.max(512)),
+                seed: None,
+                reasoning_effort: None,
+                stream: false,
+                logprobs: false,
+                top_logprobs: None,
+                return_token_ids: false,
+                prompt_token_ids: None,
+                extra_body: serde_json::Map::new(),
+            };
+            let resp = match tokio::time::timeout(remaining, ctx.llm.complete(&req)).await {
+                Ok(Ok(r)) => r,
+                Ok(Err(err)) => {
+                    tracing::warn!(
+                        session_id = %ctx.session_id,
+                        review_idx,
+                        error = %err,
+                        "fork_inspector LLM error; failing open"
+                    );
+                    return Ok((true, String::new(), tool_calls_used));
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        session_id = %ctx.session_id,
+                        review_idx,
+                        "fork_inspector LLM call timed out; failing open"
+                    );
+                    return Ok((true, String::new(), tool_calls_used));
+                }
+            };
+
+            fork_messages.push(ChatMessage::assistant(
+                resp.content.clone(),
+                None,
+                resp.tool_calls.clone(),
+            ));
+
+            if resp.tool_calls.is_empty() {
+                let text = resp.content.as_deref().unwrap_or("");
+                if let Some((passed, detail)) = Self::parse_verdict(text) {
+                    return Ok((passed, detail, tool_calls_used));
+                }
+                // Ambiguous verdict -> fail open so we never loop on formatting quirks.
+                return Ok((true, String::new(), tool_calls_used));
+            }
+
+            if step == max_steps {
+                // Out of inspector steps without emitting REJECT -> fail open.
+                return Ok((true, String::new(), tool_calls_used));
+            }
+
+            for tc in &resp.tool_calls {
+                tool_calls_used = tool_calls_used.saturating_add(1);
+                let result_text = self
+                    .execute_readonly_tool(&registry, &inspector_ctx, tc)
+                    .await;
+                fork_messages.push(ChatMessage::tool(&tc.id, &tc.name, result_text));
+            }
+        }
+
+        Ok((true, String::new(), tool_calls_used))
+    }
+
+    async fn execute_readonly_tool(
+        &self,
+        registry: &rl_core::PluginRegistry,
+        ctx: &ToolContext,
+        call: &ToolCall,
+    ) -> String {
+        if MUTATING_TOOLS.contains(&call.name.as_str()) {
+            return format!(
+                "Denied by fork_inspector: `{}` is disabled during read-only completion audit.",
+                call.name
+            );
+        }
+        let Some(tool) = registry.get_tool(&call.name) else {
+            return format!("Unknown tool `{}`.", call.name);
+        };
+        let mut checked_call = call.clone();
+        if let Ok(Some(denied)) = registry.run_pre_tool_hooks(ctx, &mut checked_call).await {
+            return denied.content;
+        }
+        match tokio::time::timeout(
+            Duration::from_secs(30),
+            tool.execute(ctx, checked_call.arguments),
+        )
+        .await
+        {
+            Ok(Ok(res)) => {
+                // Keep inspector tool output bounded so audit stays cheap.
+                if res.content.len() > 16_384 {
+                    let mut end = 16_384;
+                    while end > 0 && !res.content.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    format!("{}\n...[inspector output truncated]", &res.content[..end])
+                } else {
+                    res.content
+                }
+            }
+            Ok(Err(err)) => format!("Tool execution error: {err}"),
+            Err(_) => "Inspector read-only tool call timed out after 30s.".to_string(),
+        }
+    }
+}
+
+#[async_trait]
+impl PreToolHook for ForkInspectorPlugin {
+    fn id(&self) -> &str {
+        "fork_inspector_readonly"
+    }
+
+    async fn before_tool(
+        &self,
+        ctx: &ToolContext,
+        call: &ToolCall,
+    ) -> Result<PreToolDecision> {
+        if ctx.session_id.contains("-inspector-")
+            && MUTATING_TOOLS.contains(&call.name.as_str())
+        {
+            return Ok(PreToolDecision::Deny {
+                reason: format!(
+                    "`{}` is disabled during read-only completion audit",
+                    call.name
+                ),
+            });
+        }
+        Ok(PreToolDecision::Allow)
+    }
+}
+
+#[async_trait]
+impl TurnGuard for ForkInspectorPlugin {
+    fn id(&self) -> &str {
+        "fork_inspector"
+    }
+
+    async fn on_turn_end(
+        &self,
+        ctx: &ToolContext,
+        messages: &[ChatMessage],
+        _final_text: Option<&str>,
+    ) -> Result<TurnGuardDecision> {
+        if ctx.delegation_depth > 0 || self.config.max_reviews == 0 {
+            return Ok(TurnGuardDecision::AllowFinish);
+        }
+        if ctx.step < self.config.min_steps {
+            return Ok(TurnGuardDecision::AllowFinish);
+        }
+
+        let review_idx = {
+            let map = self.stats.lock().unwrap();
+            let used = map
+                .get(&ctx.session_id)
+                .map(|s| s.rejects)
+                .unwrap_or(0);
+            if used >= self.config.max_reviews {
+                return Ok(TurnGuardDecision::AllowFinish);
+            }
+            used + 1
+        };
+
+        let (passed, detail, tool_calls) = self.run_review(ctx, messages, review_idx).await?;
+
+        {
+            let mut map = self.stats.lock().unwrap();
+            let entry = map.entry(ctx.session_id.clone()).or_default();
+            entry.reviews_run = entry.reviews_run.saturating_add(1);
+            entry.tool_calls = entry.tool_calls.saturating_add(tool_calls);
+            if passed {
+                entry.passes = entry.passes.saturating_add(1);
+                if tool_calls == 0 {
+                    entry.zero_tool_passes = entry.zero_tool_passes.saturating_add(1);
+                }
+            } else {
+                entry.rejects = entry.rejects.saturating_add(1);
+            }
+        }
+
+        tracing::info!(
+            session_id = %ctx.session_id,
+            review_idx,
+            passed,
+            inspector_tool_calls = tool_calls,
+            "fork_inspector audit completed"
+        );
+
+        if passed {
+            return Ok(TurnGuardDecision::AllowFinish);
+        }
+
+        Ok(TurnGuardDecision::ContinueWithMessage(format!(
+            "[fork_inspector verdict=REJECT review={}/{} inspector_tools={}]\n{}\n\nAddress the missing verification or gaps above with real observed command output before finishing.",
+            review_idx, self.config.max_reviews, tool_calls, detail
+        )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyhow::bail;
+    use rl_core::{PluginRegistry, Tool};
+    use rl_llm::{CompletionResponse, LlmClient};
+    use rl_protocol::{TokenUsage, ToolDefinition, ToolResult};
+    use rl_sandbox::LocalBackend;
+    use serde_json::{Value, json};
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    struct ScriptedLlm {
+        responses: Mutex<Vec<CompletionResponse>>,
+        seen_requests: Mutex<Vec<CompletionRequest>>,
+    }
+
+    impl ScriptedLlm {
+        fn new(responses: Vec<CompletionResponse>) -> Self {
+            Self {
+                responses: Mutex::new(responses),
+                seen_requests: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl LlmClient for ScriptedLlm {
+        async fn complete(&self, req: &CompletionRequest) -> Result<CompletionResponse> {
+            self.seen_requests.lock().unwrap().push(req.clone());
+            let mut g = self.responses.lock().unwrap();
+            if g.is_empty() {
+                bail!("no scripted response left");
+            }
+            Ok(g.remove(0))
+        }
+    }
+
+    struct DummyReadTool;
+    #[async_trait]
+    impl Tool for DummyReadTool {
+        fn definition(&self) -> ToolDefinition {
+            ToolDefinition {
+                name: "read".into(),
+                description: "Read file".into(),
+                parameters: json!({ "type": "object", "properties": { "path": { "type": "string" } } }),
+            }
+        }
+        async fn execute(&self, _ctx: &ToolContext, _args: Value) -> Result<ToolResult> {
+            Ok(ToolResult {
+                call_id: String::new(),
+                name: "read".into(),
+                content: "file_body: missing edge case".into(),
+                is_error: false,
+                metadata: None,
+            })
+        }
+    }
+
+    struct DummyWriteTool;
+    #[async_trait]
+    impl Tool for DummyWriteTool {
+        fn definition(&self) -> ToolDefinition {
+            ToolDefinition {
+                name: "write".into(),
+                description: "Write file".into(),
+                parameters: json!({ "type": "object", "properties": {} }),
+            }
+        }
+        async fn execute(&self, _ctx: &ToolContext, _args: Value) -> Result<ToolResult> {
+            panic!("mutating write tool must never be executed by fork_inspector");
+        }
+    }
+
+    fn make_ctx(llm: Arc<dyn LlmClient>, step: u32) -> ToolContext {
+        ToolContext {
+            session_id: "sess-fi".into(),
+            cwd: PathBuf::from("."),
+            scratch_dir: std::env::temp_dir(),
+            step,
+            delegation_depth: 0,
+            max_delegation_depth: 2,
+            backend: Arc::new(LocalBackend),
+            llm,
+            model: "m".into(),
+            env: HashMap::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn zero_tool_pass_preserves_prefix_and_allows_finish() {
+        let llm = Arc::new(ScriptedLlm::new(vec![CompletionResponse {
+            content: Some("VERDICT: PASS\nSummary: Full pytest suite passed after final edit.".into()),
+            finish_reason: Some("stop".into()),
+            usage: TokenUsage::default(),
+            ..Default::default()
+        }]));
+        let handle = RegistryHandle::new();
+        let mut reg = PluginRegistry::new();
+        reg.register_tool(Arc::new(DummyReadTool));
+        let inspector = Arc::new(ForkInspectorPlugin::new(
+            ForkInspectorConfig::default(),
+            handle.clone(),
+        ));
+        let reg = Arc::new(reg);
+        handle.bind(&reg);
+
+        let ctx = make_ctx(llm.clone(), 10);
+        let prefix = vec![
+            ChatMessage::system("Sys"),
+            ChatMessage::user("Fix bug"),
+            ChatMessage::assistant(Some("Fixed and ran pytest.".into()), None, vec![]),
+        ];
+        let decision = inspector.on_turn_end(&ctx, &prefix, None).await.unwrap();
+        assert_eq!(decision, TurnGuardDecision::AllowFinish);
+
+        let reqs = llm.seen_requests.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        // Exact prefix preserved for KV-cache sharing.
+        assert_eq!(reqs[0].messages.len(), 4);
+        assert_eq!(reqs[0].messages[0].content, prefix[0].content);
+        assert_eq!(reqs[0].messages[2].content, prefix[2].content);
+        assert_eq!(reqs[0].tools.len(), 1);
+
+        let st = inspector.session_stats("sess-fi");
+        assert_eq!(st.passes, 1);
+        assert_eq!(st.zero_tool_passes, 1);
+        assert_eq!(st.tool_calls, 0);
+    }
+
+    #[tokio::test]
+    async fn reject_with_readonly_check_blocks_write_and_caps_max_reviews() {
+        let llm = Arc::new(ScriptedLlm::new(vec![
+            // Step 1 of review 1: calls read AND attempts forbidden write
+            CompletionResponse {
+                tool_calls: vec![
+                    ToolCall {
+                        id: "c1".into(),
+                        name: "read".into(),
+                        arguments: json!({ "path": "a.py" }),
+                    },
+                    ToolCall {
+                        id: "c2".into(),
+                        name: "write".into(),
+                        arguments: json!({}),
+                    },
+                ],
+                finish_reason: Some("tool_calls".into()),
+                ..Default::default()
+            },
+            // Step 2 of review 1: emits REJECT
+            CompletionResponse {
+                content: Some(
+                    "VERDICT: REJECT\nMissing evidence / gaps:\n- Never ran full test suite."
+                        .into(),
+                ),
+                finish_reason: Some("stop".into()),
+                ..Default::default()
+            },
+        ]));
+        let handle = RegistryHandle::new();
+        let mut reg = PluginRegistry::new();
+        reg.register_tool(Arc::new(DummyReadTool));
+        reg.register_tool(Arc::new(DummyWriteTool));
+        let inspector = Arc::new(ForkInspectorPlugin::new(
+            ForkInspectorConfig {
+                max_reviews: 1,
+                min_steps: 6,
+                ..Default::default()
+            },
+            handle.clone(),
+        ));
+        let reg = Arc::new(reg);
+        handle.bind(&reg);
+
+        let ctx = make_ctx(llm.clone(), 12);
+        let prefix = vec![ChatMessage::user("Task")];
+        let d1 = inspector.on_turn_end(&ctx, &prefix, None).await.unwrap();
+        match d1 {
+            TurnGuardDecision::ContinueWithMessage(msg) => {
+                assert!(msg.contains("fork_inspector verdict=REJECT"));
+                assert!(msg.contains("Never ran full test suite"));
+            }
+            other => panic!("expected ContinueWithMessage, got {other:?}"),
+        }
+
+        // Second attempt hits max_reviews=1 -> AllowFinish without calling LLM again.
+        let d2 = inspector.on_turn_end(&ctx, &prefix, None).await.unwrap();
+        assert_eq!(d2, TurnGuardDecision::AllowFinish);
+        assert_eq!(llm.seen_requests.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn skips_short_tasks_below_min_steps() {
+        let llm = Arc::new(ScriptedLlm::new(vec![]));
+        let handle = RegistryHandle::new();
+        let inspector = Arc::new(ForkInspectorPlugin::new(
+            ForkInspectorConfig {
+                min_steps: 6,
+                ..Default::default()
+            },
+            handle,
+        ));
+        let ctx = make_ctx(llm.clone(), 4);
+        let d = inspector.on_turn_end(&ctx, &[], None).await.unwrap();
+        assert_eq!(d, TurnGuardDecision::AllowFinish);
+        assert_eq!(llm.seen_requests.lock().unwrap().len(), 0);
+    }
+}

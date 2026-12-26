@@ -200,6 +200,18 @@ struct SharedEndpointArgs {
     #[arg(long, env = "DSH_RL_PTC_MODE", default_value = "off")]
     ptc_mode: String,
 
+    /// Opt-in: enable prefix-shared read-only `ForkInspectorPlugin` on turn end to catch premature exits.
+    #[arg(long, env = "DSH_RL_FORK_INSPECTOR", default_value_t = false)]
+    fork_inspector: bool,
+
+    /// Maximum `REJECT` continuation rounds for `ForkInspectorPlugin` (default: 2).
+    #[arg(long, env = "DSH_RL_FORK_INSPECTOR_MAX_REVIEWS", default_value_t = 2)]
+    fork_inspector_max_reviews: u32,
+
+    /// Minimum rollout steps before `ForkInspectorPlugin` triggers (default: 6).
+    #[arg(long, env = "DSH_RL_FORK_INSPECTOR_MIN_STEPS", default_value_t = 6)]
+    fork_inspector_min_steps: u32,
+
     /// Optional per-call Python execution timeout in milliseconds for `run_code` (default: 180000; paused during host tool calls).
     #[arg(long, env = "DSH_RL_PTC_TIMEOUT_MS")]
     ptc_timeout_ms: Option<u64>,
@@ -690,6 +702,9 @@ async fn build_episode_runtime(
     spill_threshold_chars: Option<usize>,
     ptc_mode: PtcMode,
     ptc_timeout_ms: Option<u64>,
+    enable_fork_inspector: bool,
+    fork_inspector_max_reviews: u32,
+    fork_inspector_min_steps: u32,
     constitution: ConstitutionConfig,
     ledger_path: Option<PathBuf>,
     scratch_dir: PathBuf,
@@ -776,6 +791,9 @@ async fn build_episode_runtime(
     tb_cfg.goal.initial_goal = goal;
     tb_cfg.goal.max_rounds = goal_max_rounds;
     tb_cfg.goal.ptc_mode = ptc_mode == PtcMode::Pure;
+    tb_cfg.enable_fork_inspector = enable_fork_inspector;
+    tb_cfg.fork_inspector.max_reviews = fork_inspector_max_reviews;
+    tb_cfg.fork_inspector.min_steps = fork_inspector_min_steps;
     switches.apply_to_tier_b(&mut tb_cfg);
     let tier_b = Some(register_tier_b(&mut registry, registry_handle.clone(), tb_cfg).await?);
 
@@ -1008,6 +1026,9 @@ async fn handle_rpc_request(
                     defaults.spill_threshold_chars,
                     PtcMode::parse(&defaults.ptc_mode)?,
                     defaults.ptc_timeout_ms,
+                    defaults.fork_inspector,
+                    defaults.fork_inspector_max_reviews,
+                    defaults.fork_inspector_min_steps,
                     ConstitutionConfig {
                         profile: resolve_constitution_profile(
                             &defaults.constitution_profile,
@@ -1346,6 +1367,9 @@ async fn main() -> Result<()> {
                 endpoint.spill_threshold_chars,
                 PtcMode::parse(&endpoint.ptc_mode)?,
                 endpoint.ptc_timeout_ms,
+                endpoint.fork_inspector,
+                endpoint.fork_inspector_max_reviews,
+                endpoint.fork_inspector_min_steps,
                 ConstitutionConfig {
                     profile: resolve_constitution_profile(
                         &endpoint.constitution_profile,
@@ -1525,6 +1549,9 @@ async fn main() -> Result<()> {
                         ep.spill_threshold_chars,
                         PtcMode::parse(&ep.ptc_mode)?,
                         ep.ptc_timeout_ms,
+                        ep.fork_inspector,
+                        ep.fork_inspector_max_reviews,
+                        ep.fork_inspector_min_steps,
                         ConstitutionConfig {
                             profile: resolve_constitution_profile(
                                 &ep.constitution_profile,
@@ -1688,6 +1715,9 @@ async fn main() -> Result<()> {
                         ep.spill_threshold_chars,
                         PtcMode::parse(&ep.ptc_mode)?,
                         ep.ptc_timeout_ms,
+                        ep.fork_inspector,
+                        ep.fork_inspector_max_reviews,
+                        ep.fork_inspector_min_steps,
                         ConstitutionConfig {
                             profile: resolve_constitution_profile(
                                 &ep.constitution_profile,

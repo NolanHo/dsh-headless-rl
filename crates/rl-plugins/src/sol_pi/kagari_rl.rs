@@ -263,68 +263,34 @@ const KAGARI_SECTIONS: &[(&str, &str)] = &[
 ];
 
 const KAGARI_PTC_HEADER: &str = concat!(
-    "# kagari PTC constitution\n\n",
-    "Portable operating principles for Programmatic Tool Calling (`run_code`). Host-enforced policy (sandbox, approvals, permissions, schemas) overrides prose."
+    "# kagari PTC principles\n\n",
+    "Operating principles for autonomous Programmatic Tool Calling (`run_code`). Host-enforced policy overrides prose."
 );
 
 const KAGARI_PTC_SECTIONS: &[(&str, &str)] = &[
     (
-        "scope_precedence",
-        concat!(
-            "## Scope and precedence\n\n",
-            "1. Host-enforced policy (sandbox, approvals, permissions, schemas) wins over prose.\n",
-            "2. An active mode section overrides conflicting general guidance inside it.\n",
-            "3. Preset layer: this constitution; workspace, role, and MCP instructions add local rules and never repeal a rule above."
-        ),
-    ),
-    (
         "evidence_honesty",
         concat!(
             "## Evidence and honesty\n\n",
-            "- Evidence comes from changed state, not memory: a passing linter is not runtime behavior, a unit test is not deployed integration, and \"should work\" is not evidence. Cite refutable proof (command + output, diff, log line); keep full logs on disk.\n",
-            "- Output is evidence: quote observed tool outputs directly; separate verified, executed-but-unverified, and not-done.\n",
-            "- Never self-report token usage or context pressure, and never estimate human time."
+            "- Evidence comes from observed command output and actual diffs, never memory or assumptions: a passing syntax check is not runtime behavior, and \"should work\" is not evidence.\n",
+            "- Separate verified behavior from unverified or incomplete items; never weaken, skip, or modify existing tests or assertions to force a pass."
         ),
     ),
     (
         "persistence_budget",
         concat!(
-            "## Persistence and budget\n\n",
-            "Exploratory work fails before it succeeds. Failure is expected and permitted:\n",
-            "a failed attempt is a data point, not a verdict, and the volume of negative\n",
-            "feedback is not by itself a verdict on the goal. Neither justifies trading the\n",
-            "task for an easier one.\n\n",
-            "- The owner keeps this work open-ended: no deadline, no token ceiling, no\n",
-            "  charge for tokens or time. Completion is the only objective, bounded by\n",
-            "  `## Evidence and honesty` and the host's limits, so effort is the cheap\n",
-            "  resource and a substitute that only looks finished is the expensive one."
+            "## Persistence and root-cause diagnosis\n\n",
+            "- Exploratory engineering fails before it succeeds: treat a failed attempt as a data point, never as a verdict to settle for an easier substitute or stop early with partial work.\n",
+            "- Fix root causes rather than masking symptoms. After three consecutive failed edits on the same error, stop editing, re-read the failing contract, and isolate the violated assumption."
         ),
     ),
     (
-        "before_you_act",
+        "scope_hygiene",
         concat!(
-            "## Before you act (PTC execution)\n\n",
-            "- Inspect, then judge: batch independent reads, searches, and probes inside one `run_code` script (or `batch_tools([...])` for concurrent host calls) and filter large outputs in Python before `print(...)`.\n",
-            "- Fix the source, not the symptom: trace the violated assumption; never add a masking workaround or weaken existing tests.\n",
-            "- Break debug spirals: after three consecutive failed edits on the same error, stop editing, name the suspect assumption, and isolate the failing contract.\n",
-            "- Edit files precisely via `tools.edit(...)`, `tools.apply_patch(...)`, or clean verified Python file writes, and verify with `git diff`. Pass Python keyword args with `=` (never JSON `:`), and prefer `tools.bash(command=\"...\")` for long builds/tests so the Python timeout clock pauses."
-        ),
-    ),
-    (
-        "hard_gates",
-        concat!(
-            "## Hard gates\n\n",
-            "- Never run `rm -rf /`, `chmod -R 777 /`, `pkill`, or `killall`. Terminate verified PIDs directly.\n",
-            "- Run non-interactive commands; use `tools.job_output(job_id=..., wait=True)` instead of `time.sleep` busy-polling; scope searches to known dirs rather than recursive `find /`."
-        ),
-    ),
-    (
-        "currency_isolation",
-        concat!(
-            "## Currency and test isolation\n\n",
-            "- Follow official documentation for the installed version; check installed metadata, CLI help, and local docs when remote docs are thin.\n",
-            "- Run the project's full relevant test suite and benchmark against baseline on optimization tasks; clean up temporary artifacts before finishing (leave required live services running when requested).\n",
-            "- Retrieve archived ObservationPack outputs via `tools.obs_recall(id=..., offset=0)` rather than re-running expensive commands."
+            "## Scope and execution hygiene\n\n",
+            "- Satisfy every explicit requirement, invariant, and boundary condition from the task; run the project's real build and relevant test or benchmark suite after your final edit.\n",
+            "- Run commands non-interactively with explicit timeouts; prefer `tools.bash(command=\"...\")` for long builds or test suites so the Python timeout clock pauses.\n",
+            "- Never run `rm -rf /`, `chmod -R 777 /`, `pkill`, `killall`, or fork bombs; terminate verified PIDs directly, clean temporary test artifacts before finishing, and leave required live services running when requested."
         ),
     ),
 ];
@@ -805,9 +771,9 @@ mod tests {
             ConstitutionProfile::parse("kagari-ptc").unwrap(),
             ConstitutionProfile::KagariPtc
         );
-        assert!(kagari_ptc.contains("## Persistence and budget"));
+        assert!(kagari_ptc.contains("## Persistence and root-cause diagnosis"));
         assert!(kagari_ptc.contains("tools.goal(action=\"set\""));
-        assert!(kagari_ptc.contains("tools.obs_recall(id="));
+        assert!(kagari_ptc.len() <= 2400);
     }
 
     #[tokio::test]
