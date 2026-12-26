@@ -168,7 +168,7 @@ struct SharedEndpointArgs {
     #[arg(long)]
     ledger_path: Option<PathBuf>,
 
-    /// Constitution profile when `kagari_constitution` is enabled: `auto` (`kagari` for standard, `kagari-ptc` for pure PTC), `kagari`, `kagari-ptc`, `rl`, `ptc`, or `minimal`.
+    /// Constitution profile when `kagari_constitution` is enabled: `auto` (`kagari` for standard; disabled by default in pure PTC per Waves 5-8 `-6.82%` Non-D5 `p=0.0134` evidence), `kagari`, `kagari-ptc`, `rl`, `ptc`, or `minimal`.
     #[arg(long, env = "DSH_RL_CONSTITUTION_PROFILE", default_value = "auto")]
     constitution_profile: String,
 
@@ -180,11 +180,11 @@ struct SharedEndpointArgs {
     #[arg(long = "disable-constitution-section", value_delimiter = ',')]
     disable_constitution_sections: Vec<String>,
 
-    /// Optional byte threshold above which `observation_pack` archives tool outputs (default: 24576).
+    /// Optional byte threshold above which `observation_pack` archives tool outputs (default: 24576 standard, 49152 pure PTC).
     #[arg(long, env = "DSH_RL_OBS_PACK_THRESHOLD_BYTES")]
     obs_pack_threshold_bytes: Option<usize>,
 
-    /// Optional full-send count before `observation_pack` replaces archived outputs with placeholders (default: 6).
+    /// Optional full-send count before `observation_pack` replaces archived outputs with placeholders (default: 6 standard, 8 pure PTC).
     #[arg(long, env = "DSH_RL_OBS_PACK_FULL_SENDS")]
     obs_pack_full_sends: Option<u32>,
 
@@ -200,9 +200,13 @@ struct SharedEndpointArgs {
     #[arg(long, env = "DSH_RL_PTC_MODE", default_value = "off")]
     ptc_mode: String,
 
-    /// Opt-in: enable prefix-shared read-only `ForkInspectorPlugin` on turn end to catch premature exits.
+    /// Enable prefix-shared read-only `ForkInspectorPlugin` on turn end (default ON in `--ptc-mode pure`, opt-in in standard mode).
     #[arg(long, env = "DSH_RL_FORK_INSPECTOR", default_value_t = false)]
     fork_inspector: bool,
+
+    /// Disable `ForkInspectorPlugin` even when `--ptc-mode pure` is active.
+    #[arg(long, env = "DSH_RL_NO_FORK_INSPECTOR", default_value_t = false)]
+    no_fork_inspector: bool,
 
     /// Maximum `REJECT` continuation rounds for `ForkInspectorPlugin` (default: 2).
     #[arg(long, env = "DSH_RL_FORK_INSPECTOR_MAX_REVIEWS", default_value_t = 2)]
@@ -614,8 +618,13 @@ fn load_plugins_config(path: Option<&Path>) -> Result<BTreeMap<String, bool>> {
         .with_context(|| format!("invalid plugins config JSON in {:?}", p))
 }
 
+fn is_auto_constitution(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto")
+}
+
 fn resolve_constitution_profile(raw: &str, ptc_mode: PtcMode) -> Result<ConstitutionProfile> {
-    if raw.trim().eq_ignore_ascii_case("auto") || raw.trim().is_empty() {
+    if is_auto_constitution(raw) {
         return Ok(if ptc_mode == PtcMode::Pure {
             ConstitutionProfile::KagariPtc
         } else {
@@ -623,6 +632,23 @@ fn resolve_constitution_profile(raw: &str, ptc_mode: PtcMode) -> Result<Constitu
         });
     }
     ConstitutionProfile::parse(raw)
+}
+
+fn resolve_fork_inspector(defaults: &SharedEndpointArgs, ptc_mode: PtcMode) -> bool {
+    if defaults.no_fork_inspector {
+        return false;
+    }
+    defaults.fork_inspector || ptc_mode == PtcMode::Pure
+}
+
+fn default_obs_pack_params(ptc_mode: PtcMode) -> (usize, u32) {
+    if ptc_mode == PtcMode::Pure {
+        // Pure-PTC emits curated Python prints; 48 KiB / 8 sends avoids over-packing
+        // while keeping safe archival on extreme outputs (Waves 7-8: W7c 57.64%, W8a 56.94%).
+        (49_152, 8)
+    } else {
+        (24_576, 6)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -646,6 +672,12 @@ fn resolve_plugin_switches(
     );
     if parsed_ptc_mode != PtcMode::Off {
         switches.ptc = true;
+    }
+    // Empirically (Waves 5-8, N=1,296 Pure-PTC trials), static constitutions hurt
+    // Pure-PTC Non-D5 pass rate by -6.82% (p=0.0134). Disable under `auto` unless
+    // the caller selects an explicit profile or re-enables `kagari_constitution`.
+    if parsed_ptc_mode == PtcMode::Pure && is_auto_constitution(&defaults.constitution_profile) {
+        switches.kagari_constitution = false;
     }
     if defaults.self_goal {
         switches.goal = true;
@@ -737,12 +769,10 @@ async fn build_episode_runtime(
     }
     sol_pi_cfg.constitution = effective_constitution;
     sol_pi_cfg.observation_pack.recall_hint_ptc = ptc_mode == PtcMode::Pure;
-    if let Some(n) = obs_pack_threshold_bytes {
-        sol_pi_cfg.observation_pack.threshold_bytes = n;
-    }
-    if let Some(n) = obs_pack_full_sends {
-        sol_pi_cfg.observation_pack.full_sends = n;
-    }
+    let (default_obs_bytes, default_obs_sends) = default_obs_pack_params(ptc_mode);
+    sol_pi_cfg.observation_pack.threshold_bytes =
+        obs_pack_threshold_bytes.unwrap_or(default_obs_bytes);
+    sol_pi_cfg.observation_pack.full_sends = obs_pack_full_sends.unwrap_or(default_obs_sends);
     switches.apply_to_sol_pi(&mut sol_pi_cfg);
     let jobs_handle = builtin.jobs.clone();
     let running_jobs = Arc::new(move || {
@@ -1007,6 +1037,7 @@ async fn handle_rpc_request(
                     extra_body.insert(k, v);
                 }
 
+                let parsed_ptc_mode = PtcMode::parse(&defaults.ptc_mode)?;
                 let bundle = build_episode_runtime(
                     llm,
                     backend,
@@ -1024,19 +1055,19 @@ async fn handle_rpc_request(
                     defaults.obs_pack_threshold_bytes,
                     defaults.obs_pack_full_sends,
                     defaults.spill_threshold_chars,
-                    PtcMode::parse(&defaults.ptc_mode)?,
+                    parsed_ptc_mode,
                     defaults.ptc_timeout_ms,
-                    defaults.fork_inspector,
+                    resolve_fork_inspector(defaults, parsed_ptc_mode),
                     defaults.fork_inspector_max_reviews,
                     defaults.fork_inspector_min_steps,
                     ConstitutionConfig {
                         profile: resolve_constitution_profile(
                             &defaults.constitution_profile,
-                            PtcMode::parse(&defaults.ptc_mode)?,
+                            parsed_ptc_mode,
                         )?,
                         disabled_sections: defaults.disable_constitution_sections.clone(),
                         enable_self_goal: defaults.self_goal,
-                        ptc_mode: PtcMode::parse(&defaults.ptc_mode)? == PtcMode::Pure,
+                        ptc_mode: parsed_ptc_mode == PtcMode::Pure,
                     },
                     defaults.ledger_path.clone(),
                     scratch_dir.clone(),
@@ -1350,6 +1381,8 @@ async fn main() -> Result<()> {
             let extra_body = parse_extra_body(endpoint.extra_body.as_deref())?;
             let cancel_rx = spawn_signal_watcher();
 
+            let parsed_ptc_mode = PtcMode::parse(&endpoint.ptc_mode)?;
+            let enable_fork_inspector = resolve_fork_inspector(&endpoint, parsed_ptc_mode);
             let bundle = build_episode_runtime(
                 llm,
                 backend,
@@ -1365,19 +1398,19 @@ async fn main() -> Result<()> {
                 endpoint.obs_pack_threshold_bytes,
                 endpoint.obs_pack_full_sends,
                 endpoint.spill_threshold_chars,
-                PtcMode::parse(&endpoint.ptc_mode)?,
+                parsed_ptc_mode,
                 endpoint.ptc_timeout_ms,
-                endpoint.fork_inspector,
+                enable_fork_inspector,
                 endpoint.fork_inspector_max_reviews,
                 endpoint.fork_inspector_min_steps,
                 ConstitutionConfig {
                     profile: resolve_constitution_profile(
                         &endpoint.constitution_profile,
-                        PtcMode::parse(&endpoint.ptc_mode)?,
+                        parsed_ptc_mode,
                     )?,
                     disabled_sections: endpoint.disable_constitution_sections.clone(),
                     enable_self_goal: endpoint.self_goal,
-                    ptc_mode: PtcMode::parse(&endpoint.ptc_mode)? == PtcMode::Pure,
+                    ptc_mode: parsed_ptc_mode == PtcMode::Pure,
                 },
                 endpoint.ledger_path,
                 scratch.clone(),
@@ -1532,6 +1565,7 @@ async fn main() -> Result<()> {
                         &switches,
                         ep.allow_unsafe_host_fs_tools,
                     )?;
+                    let parsed_ptc_mode = PtcMode::parse(&ep.ptc_mode)?;
                     let bundle = build_episode_runtime(
                         llm,
                         backend,
@@ -1547,19 +1581,19 @@ async fn main() -> Result<()> {
                         ep.obs_pack_threshold_bytes,
                         ep.obs_pack_full_sends,
                         ep.spill_threshold_chars,
-                        PtcMode::parse(&ep.ptc_mode)?,
+                        parsed_ptc_mode,
                         ep.ptc_timeout_ms,
-                        ep.fork_inspector,
+                        resolve_fork_inspector(&ep, parsed_ptc_mode),
                         ep.fork_inspector_max_reviews,
                         ep.fork_inspector_min_steps,
                         ConstitutionConfig {
                             profile: resolve_constitution_profile(
                                 &ep.constitution_profile,
-                                PtcMode::parse(&ep.ptc_mode)?,
+                                parsed_ptc_mode,
                             )?,
                             disabled_sections: ep.disable_constitution_sections.clone(),
                             enable_self_goal: ep.self_goal,
-                            ptc_mode: PtcMode::parse(&ep.ptc_mode)? == PtcMode::Pure,
+                            ptc_mode: parsed_ptc_mode == PtcMode::Pure,
                         },
                         ep.ledger_path.clone(),
                         scratch.clone(),
@@ -1698,6 +1732,7 @@ async fn main() -> Result<()> {
                         &switches,
                         ep.allow_unsafe_host_fs_tools,
                     )?;
+                    let parsed_ptc_mode = PtcMode::parse(&ep.ptc_mode)?;
                     let bundle = build_episode_runtime(
                         llm,
                         backend,
@@ -1713,19 +1748,19 @@ async fn main() -> Result<()> {
                         ep.obs_pack_threshold_bytes,
                         ep.obs_pack_full_sends,
                         ep.spill_threshold_chars,
-                        PtcMode::parse(&ep.ptc_mode)?,
+                        parsed_ptc_mode,
                         ep.ptc_timeout_ms,
-                        ep.fork_inspector,
+                        resolve_fork_inspector(&ep, parsed_ptc_mode),
                         ep.fork_inspector_max_reviews,
                         ep.fork_inspector_min_steps,
                         ConstitutionConfig {
                             profile: resolve_constitution_profile(
                                 &ep.constitution_profile,
-                                PtcMode::parse(&ep.ptc_mode)?,
+                                parsed_ptc_mode,
                             )?,
                             disabled_sections: ep.disable_constitution_sections.clone(),
                             enable_self_goal: ep.self_goal,
-                            ptc_mode: PtcMode::parse(&ep.ptc_mode)? == PtcMode::Pure,
+                            ptc_mode: parsed_ptc_mode == PtcMode::Pure,
                         },
                         ep.ledger_path.clone(),
                         scratch.clone(),
@@ -1906,4 +1941,90 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_cli_args(extra: &[&str]) -> SharedEndpointArgs {
+        let mut argv = vec!["dsh-rl", "run", "--prompt", "hi"];
+        argv.extend_from_slice(extra);
+        let cli = Cli::try_parse_from(argv).expect("cli should parse");
+        match cli.command {
+            Commands::Run { endpoint, .. } => endpoint,
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn pure_ptc_defaults_match_wave8_champion() {
+        let ep = sample_cli_args(&["--ptc-mode", "pure"]);
+        let mode = PtcMode::parse(&ep.ptc_mode).unwrap();
+        assert_eq!(mode, PtcMode::Pure);
+        let switches = resolve_plugin_switches(
+            &ep,
+            None,
+            None,
+            None,
+            None,
+            &BTreeMap::new(),
+            &[],
+            &[],
+        )
+        .unwrap();
+        assert!(switches.ptc);
+        assert!(
+            !switches.kagari_constitution,
+            "pure PTC auto profile must disable static constitution by default"
+        );
+        assert!(resolve_fork_inspector(&ep, mode));
+        assert_eq!(default_obs_pack_params(mode), (49_152, 8));
+    }
+
+    #[test]
+    fn pure_ptc_explicit_overrides_work() {
+        let ep = sample_cli_args(&[
+            "--ptc-mode",
+            "pure",
+            "--constitution-profile",
+            "kagari-ptc",
+            "--no-fork-inspector",
+        ]);
+        let mode = PtcMode::parse(&ep.ptc_mode).unwrap();
+        let switches = resolve_plugin_switches(
+            &ep,
+            None,
+            None,
+            None,
+            None,
+            &BTreeMap::new(),
+            &[],
+            &[],
+        )
+        .unwrap();
+        assert!(switches.kagari_constitution);
+        assert!(!resolve_fork_inspector(&ep, mode));
+    }
+
+    #[test]
+    fn standard_mode_defaults_preserve_w5d_champion() {
+        let ep = sample_cli_args(&[]);
+        let mode = PtcMode::parse(&ep.ptc_mode).unwrap();
+        assert_eq!(mode, PtcMode::Off);
+        let switches = resolve_plugin_switches(
+            &ep,
+            None,
+            None,
+            None,
+            None,
+            &BTreeMap::new(),
+            &[],
+            &[],
+        )
+        .unwrap();
+        assert!(switches.kagari_constitution);
+        assert!(!resolve_fork_inspector(&ep, mode));
+        assert_eq!(default_obs_pack_params(mode), (24_576, 6));
+    }
 }
