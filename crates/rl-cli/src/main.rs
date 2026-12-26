@@ -168,8 +168,8 @@ struct SharedEndpointArgs {
     #[arg(long)]
     ledger_path: Option<PathBuf>,
 
-    /// Constitution profile when `kagari_constitution` is enabled: `rl`, `ptc`, `kagari`, `kagari-ptc`, or `minimal`.
-    #[arg(long, env = "DSH_RL_CONSTITUTION_PROFILE", default_value = "rl")]
+    /// Constitution profile when `kagari_constitution` is enabled: `auto` (`kagari` for standard, `kagari-ptc` for pure PTC), `kagari`, `kagari-ptc`, `rl`, `ptc`, or `minimal`.
+    #[arg(long, env = "DSH_RL_CONSTITUTION_PROFILE", default_value = "auto")]
     constitution_profile: String,
 
     /// Opt-in: append mode-aware self-directed goal guidance to the constitution and ensure `goal` is enabled.
@@ -602,6 +602,17 @@ fn load_plugins_config(path: Option<&Path>) -> Result<BTreeMap<String, bool>> {
         .with_context(|| format!("invalid plugins config JSON in {:?}", p))
 }
 
+fn resolve_constitution_profile(raw: &str, ptc_mode: PtcMode) -> Result<ConstitutionProfile> {
+    if raw.trim().eq_ignore_ascii_case("auto") || raw.trim().is_empty() {
+        return Ok(if ptc_mode == PtcMode::Pure {
+            ConstitutionProfile::KagariPtc
+        } else {
+            ConstitutionProfile::Kagari
+        });
+    }
+    ConstitutionProfile::parse(raw)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn resolve_plugin_switches(
     defaults: &SharedEndpointArgs,
@@ -998,7 +1009,10 @@ async fn handle_rpc_request(
                     PtcMode::parse(&defaults.ptc_mode)?,
                     defaults.ptc_timeout_ms,
                     ConstitutionConfig {
-                        profile: ConstitutionProfile::parse(&defaults.constitution_profile)?,
+                        profile: resolve_constitution_profile(
+                            &defaults.constitution_profile,
+                            PtcMode::parse(&defaults.ptc_mode)?,
+                        )?,
                         disabled_sections: defaults.disable_constitution_sections.clone(),
                         enable_self_goal: defaults.self_goal,
                         ptc_mode: PtcMode::parse(&defaults.ptc_mode)? == PtcMode::Pure,
@@ -1333,7 +1347,10 @@ async fn main() -> Result<()> {
                 PtcMode::parse(&endpoint.ptc_mode)?,
                 endpoint.ptc_timeout_ms,
                 ConstitutionConfig {
-                    profile: ConstitutionProfile::parse(&endpoint.constitution_profile)?,
+                    profile: resolve_constitution_profile(
+                        &endpoint.constitution_profile,
+                        PtcMode::parse(&endpoint.ptc_mode)?,
+                    )?,
                     disabled_sections: endpoint.disable_constitution_sections.clone(),
                     enable_self_goal: endpoint.self_goal,
                     ptc_mode: PtcMode::parse(&endpoint.ptc_mode)? == PtcMode::Pure,
@@ -1509,7 +1526,10 @@ async fn main() -> Result<()> {
                         PtcMode::parse(&ep.ptc_mode)?,
                         ep.ptc_timeout_ms,
                         ConstitutionConfig {
-                            profile: ConstitutionProfile::parse(&ep.constitution_profile)?,
+                            profile: resolve_constitution_profile(
+                                &ep.constitution_profile,
+                                PtcMode::parse(&ep.ptc_mode)?,
+                            )?,
                             disabled_sections: ep.disable_constitution_sections.clone(),
                             enable_self_goal: ep.self_goal,
                             ptc_mode: PtcMode::parse(&ep.ptc_mode)? == PtcMode::Pure,
@@ -1669,7 +1689,10 @@ async fn main() -> Result<()> {
                         PtcMode::parse(&ep.ptc_mode)?,
                         ep.ptc_timeout_ms,
                         ConstitutionConfig {
-                            profile: ConstitutionProfile::parse(&ep.constitution_profile)?,
+                            profile: resolve_constitution_profile(
+                                &ep.constitution_profile,
+                                PtcMode::parse(&ep.ptc_mode)?,
+                            )?,
                             disabled_sections: ep.disable_constitution_sections.clone(),
                             enable_self_goal: ep.self_goal,
                             ptc_mode: PtcMode::parse(&ep.ptc_mode)? == PtcMode::Pure,
