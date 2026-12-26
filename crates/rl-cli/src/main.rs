@@ -25,15 +25,17 @@ use rl_core::{
 use rl_llm::{LlmClient, OpenAiCompatClient, OpenAiCompatClientOptions, UpstreamRetryConfig};
 use rl_plugins::tier_b::McpServerConfig;
 use rl_plugins::{
-    EfficiencyLedger, PLUGIN_CATALOG, PluginSwitchSet, SolPiConfig, TierAConfig, TierBConfig,
-    TierBHandles, parse_plugins_config_json, register_sol_pi, register_tier_a_with_economic_gate,
-    register_tier_b,
+    ConstitutionConfig, ConstitutionProfile, EfficiencyLedger, PLUGIN_CATALOG, PluginSwitchSet,
+    SolPiConfig, TierAConfig, TierBConfig, TierBHandles, parse_plugins_config_json,
+    register_sol_pi_with_jobs, register_tier_a_with_economic_gate, register_tier_b,
 };
 use rl_protocol::{
     RolloutStopReason, StepTokenTrace, TokenUsage, VerlTrajectoryRecord, read_session_log,
 };
 use rl_sandbox::{DockerBackend, ExecAgentBackend, ExecutionBackend, LocalBackend};
-use rl_tools::{BuiltinToolsConfig, BuiltinToolsHandles, register_builtin_tools_with_config};
+use rl_tools::{
+    BuiltinToolsConfig, BuiltinToolsHandles, JobStatus, register_builtin_tools_with_config,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader as TokioBufReader};
@@ -165,6 +167,14 @@ struct SharedEndpointArgs {
     /// Optional append-only JSONL path for SoL-Pi `EfficiencyLedger` telemetry.
     #[arg(long)]
     ledger_path: Option<PathBuf>,
+
+    /// Constitution profile when `kagari_constitution` is enabled: `rl`, `kagari`, or `minimal`.
+    #[arg(long, env = "DSH_RL_CONSTITUTION_PROFILE", default_value = "rl")]
+    constitution_profile: String,
+
+    /// Constitution section IDs to omit (repeatable or comma-separated) for leave-one-section-out ablations.
+    #[arg(long = "disable-constitution-section", value_delimiter = ',')]
+    disable_constitution_sections: Vec<String>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -628,6 +638,7 @@ async fn build_episode_runtime(
     compaction_trigger_tokens: Option<u64>,
     closed_book_mode: bool,
     strict_rl_hygiene: bool,
+    constitution: ConstitutionConfig,
     ledger_path: Option<PathBuf>,
     scratch_dir: PathBuf,
     cleanup_scratch: bool,
@@ -649,8 +660,23 @@ async fn build_episode_runtime(
     // and `economic_compact` provides its controller to `CompactionPlugin`.
     let mut sol_pi_cfg = SolPiConfig::default();
     sol_pi_cfg.ledger.path = ledger_path;
+    sol_pi_cfg.constitution = constitution;
     switches.apply_to_sol_pi(&mut sol_pi_cfg);
-    let sol_pi_handles = register_sol_pi(&mut registry, registry_handle.clone(), sol_pi_cfg);
+    let jobs_handle = builtin.jobs.clone();
+    let running_jobs = Arc::new(move || {
+        jobs_handle
+            .list()
+            .into_iter()
+            .filter(|j| j.status == JobStatus::Running)
+            .map(|j| format!("{}: {}", j.job_id, j.command_preview))
+            .collect::<Vec<_>>()
+    });
+    let sol_pi_handles = register_sol_pi_with_jobs(
+        &mut registry,
+        registry_handle.clone(),
+        sol_pi_cfg,
+        Some(running_jobs),
+    );
 
     let mut ta_cfg = TierAConfig::default();
     ta_cfg.admission.closed_book_mode = closed_book_mode;
@@ -900,6 +926,10 @@ async fn handle_rpc_request(
                         .or(defaults.compaction_trigger_tokens),
                     params.closed_book_mode.unwrap_or(defaults.closed_book_mode),
                     params.strict_rl_hygiene.unwrap_or(defaults.strict_rl_hygiene),
+                    ConstitutionConfig {
+                        profile: ConstitutionProfile::parse(&defaults.constitution_profile)?,
+                        disabled_sections: defaults.disable_constitution_sections.clone(),
+                    },
                     defaults.ledger_path.clone(),
                     scratch_dir.clone(),
                     true,
@@ -1223,6 +1253,10 @@ async fn main() -> Result<()> {
                 endpoint.compaction_trigger_tokens,
                 endpoint.closed_book_mode,
                 endpoint.strict_rl_hygiene,
+                ConstitutionConfig {
+                    profile: ConstitutionProfile::parse(&endpoint.constitution_profile)?,
+                    disabled_sections: endpoint.disable_constitution_sections.clone(),
+                },
                 endpoint.ledger_path,
                 scratch.clone(),
                 cleanup_scratch,
@@ -1387,6 +1421,10 @@ async fn main() -> Result<()> {
                         ep.compaction_trigger_tokens,
                         ep.closed_book_mode,
                         ep.strict_rl_hygiene,
+                        ConstitutionConfig {
+                            profile: ConstitutionProfile::parse(&ep.constitution_profile)?,
+                            disabled_sections: ep.disable_constitution_sections.clone(),
+                        },
                         ep.ledger_path.clone(),
                         scratch.clone(),
                         true,
@@ -1535,6 +1573,10 @@ async fn main() -> Result<()> {
                         ep.compaction_trigger_tokens,
                         ep.closed_book_mode,
                         ep.strict_rl_hygiene,
+                        ConstitutionConfig {
+                            profile: ConstitutionProfile::parse(&ep.constitution_profile)?,
+                            disabled_sections: ep.disable_constitution_sections.clone(),
+                        },
                         ep.ledger_path.clone(),
                         scratch.clone(),
                         true,

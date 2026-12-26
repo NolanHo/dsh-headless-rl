@@ -754,6 +754,13 @@ async fn parse_sse_stream(resp: reqwest::Response) -> Result<CompletionResponse>
             let Ok(v) = serde_json::from_str::<Value>(data) else {
                 continue;
             };
+            if let Some(err_val) = v.get("error").filter(|e| !e.is_null()) {
+                let snippet = err_val.to_string();
+                bail!(
+                    "SSE stream emitted error event: {}",
+                    &snippet[..snippet.len().min(512)]
+                );
+            }
             saw_any_event = true;
             accum.feed_event(&v);
         }
@@ -763,7 +770,23 @@ async fn parse_sse_stream(resp: reqwest::Response) -> Result<CompletionResponse>
         bail!("SSE stream closed without emitting any data frames");
     }
 
-    Ok(accum.finish())
+    let finished = accum.finish();
+    let has_content = finished
+        .content
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    let has_reasoning = finished
+        .reasoning_content
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    if !has_content && !has_reasoning && finished.tool_calls.is_empty() {
+        bail!(
+            "SSE stream closed with empty assistant response (finish_reason={:?})",
+            finished.finish_reason
+        );
+    }
+
+    Ok(finished)
 }
 
 #[cfg(test)]

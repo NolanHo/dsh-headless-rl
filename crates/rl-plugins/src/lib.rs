@@ -10,11 +10,12 @@ pub use ablation::{
     resolve_plugin_id, valid_plugin_ids,
 };
 pub use sol_pi::{
-    ActionFusionConfig, ActionFusionTool, EconomicCompactConfig, EconomicCompactionController,
-    EfficiencyLedger, EfficiencyLedgerConfig, EfficiencyLedgerSummary, EvidenceReducerConfig,
-    EvidenceReducerPlugin, KagariConstitutionSection, ObsRecallTool, ObservationPackConfig,
-    ObservationPackPlugin, ObservationPackStore, RL_CONSTITUTION_TEXT, SolPiConfig, SolPiHandles,
-    VerifyEditsPlugin, register_sol_pi,
+    ActionFusionConfig, ActionFusionTool, ConstitutionConfig, ConstitutionProfile,
+    EconomicCompactConfig, EconomicCompactionController, EfficiencyLedger, EfficiencyLedgerConfig,
+    EfficiencyLedgerSummary, EvidenceReducerConfig, EvidenceReducerPlugin, ExitGuardPlugin,
+    KagariConstitutionSection, ObsRecallTool, ObservationPackConfig, ObservationPackPlugin,
+    ObservationPackStore, RL_CONSTITUTION_TEXT, SolPiConfig, SolPiHandles, VerifyEditsPlugin,
+    register_sol_pi, register_sol_pi_with_jobs, render_constitution,
 };
 pub use tier_a::{TierAConfig, register_tier_a, register_tier_a_with_economic_gate};
 pub use tier_b::{TierBConfig, TierBHandles, register_tier_b};

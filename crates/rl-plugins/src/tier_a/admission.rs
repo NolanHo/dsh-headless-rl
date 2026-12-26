@@ -40,7 +40,7 @@ impl Default for AdmissionConfig {
             deny_patterns: Vec::new(),
             block_destructive_rm: true,
             block_fork_bomb: true,
-            block_detached_process: true,
+            block_detached_process: false,
             block_pattern_kill: true,
             closed_book_mode: false,
             strict_rl_hygiene: false,
@@ -505,6 +505,7 @@ mod tests {
     #[tokio::test]
     async fn enforces_command_position_detached_process_and_closed_book_and_rl_hygiene() {
         let plugin = AdmissionPlugin::new(AdmissionConfig {
+            block_detached_process: true,
             closed_book_mode: true,
             strict_rl_hygiene: true,
             ..Default::default()

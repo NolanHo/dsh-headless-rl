@@ -240,6 +240,15 @@ pub const PLUGIN_CATALOG: &[PluginDescriptor] = &[
         hooks: &["post_tool", "turn_guard"],
         description: "One-shot verification-first turn guard nudging unverified code edits before turn completion",
     },
+    PluginDescriptor {
+        id: "exit_guard",
+        aliases: &["kagari_exit_guard", "job_exit_guard"],
+        tier: "sol_pi",
+        default_enabled: false,
+        tools: &[],
+        hooks: &["turn_guard"],
+        description: "Running-job exit guard nudging the agent to collect or kill active background jobs before turn completion",
+    },
 ];
 
 /// Normalize a canonical plugin ID or documented alias to its canonical ID.
@@ -288,6 +297,7 @@ pub struct PluginSwitchSet {
     pub economic_compact: bool,
     pub kagari_constitution: bool,
     pub verify_edits: bool,
+    pub exit_guard: bool,
 }
 
 impl Default for PluginSwitchSet {
@@ -316,6 +326,7 @@ impl Default for PluginSwitchSet {
             economic_compact: true,
             kagari_constitution: true,
             verify_edits: true,
+            exit_guard: false,
         }
     }
 }
@@ -353,6 +364,7 @@ impl PluginSwitchSet {
             self.economic_compact = false;
             self.kagari_constitution = false;
             self.verify_edits = false;
+            self.exit_guard = false;
         }
     }
 
@@ -389,6 +401,7 @@ impl PluginSwitchSet {
             "economic_compact" => self.economic_compact = enabled,
             "kagari_constitution" => self.kagari_constitution = enabled,
             "verify_edits" => self.verify_edits = enabled,
+            "exit_guard" => self.exit_guard = enabled,
             _ => unreachable!("all PLUGIN_CATALOG ids handled"),
         }
         Ok(())
@@ -444,6 +457,7 @@ impl PluginSwitchSet {
         cfg.enable_economic_compact = self.economic_compact;
         cfg.enable_kagari_constitution = self.kagari_constitution;
         cfg.enable_verify_edits = self.verify_edits;
+        cfg.enable_exit_guard = self.exit_guard;
     }
 
     /// Return active plugin IDs in catalog order.
@@ -462,7 +476,7 @@ impl PluginSwitchSet {
             .collect()
     }
 
-    fn as_pairs(&self) -> [(&'static str, bool); 23] {
+    fn as_pairs(&self) -> [(&'static str, bool); 24] {
         [
             ("bash", self.bash),
             ("jobs", self.jobs),
@@ -487,6 +501,7 @@ impl PluginSwitchSet {
             ("economic_compact", self.economic_compact),
             ("kagari_constitution", self.kagari_constitution),
             ("verify_edits", self.verify_edits),
+            ("exit_guard", self.exit_guard),
         ]
     }
 }
@@ -528,8 +543,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn supports_leave_one_out_and_additive_ablations_across_all_23_plugins() {
-        assert_eq!(PLUGIN_CATALOG.len(), 23);
+    fn supports_leave_one_out_and_additive_ablations_across_all_24_plugins() {
+        assert_eq!(PLUGIN_CATALOG.len(), 24);
 
         // Leave-one-out via aliases & hyphenated names (including SoL-Pi modules)
         let mut set = PluginSwitchSet::default();

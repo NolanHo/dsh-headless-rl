@@ -98,8 +98,14 @@ impl ExecutionBackend for LocalBackend {
         let mut stderr_pipe = child.stderr.take().unwrap();
 
         let cap = req.max_output_bytes.max(1024);
-        let out_task = tokio::spawn(async move { read_bounded(&mut stdout_pipe, cap).await });
-        let err_task = tokio::spawn(async move { read_bounded(&mut stderr_pipe, cap).await });
+        let out_buf = std::sync::Arc::new(std::sync::Mutex::new((Vec::new(), false)));
+        let err_buf = std::sync::Arc::new(std::sync::Mutex::new((Vec::new(), false)));
+        let out_buf_c = out_buf.clone();
+        let err_buf_c = err_buf.clone();
+        let out_task =
+            tokio::spawn(async move { read_bounded_into(&mut stdout_pipe, cap, out_buf_c).await });
+        let err_task =
+            tokio::spawn(async move { read_bounded_into(&mut stderr_pipe, cap, err_buf_c).await });
 
         let timeout = Duration::from_millis(req.timeout_ms.max(100));
         let (exit_code, timed_out) = match tokio::time::timeout(timeout, child.wait()).await {
@@ -113,8 +119,24 @@ impl ExecutionBackend for LocalBackend {
             }
         };
 
-        let (stdout, out_trunc) = out_task.await.unwrap_or_else(|_| (String::new(), false));
-        let (stderr, err_trunc) = err_task.await.unwrap_or_else(|_| (String::new(), false));
+        // Kill any remaining same-pgid descendants before draining pipes, and bound pipe
+        // draining so a `setsid()` grandchild holding inherited stdio FDs can never hang exec.
+        drop(_pg_guard);
+        let drain_grace = Duration::from_secs(2);
+        if tokio::time::timeout(drain_grace, out_task).await.is_err() {
+            // Task dropped/cancelled on timeout; captured bytes remain intact in `out_buf`.
+        }
+        if tokio::time::timeout(drain_grace, err_task).await.is_err() {
+            // Task dropped/cancelled on timeout; captured bytes remain intact in `err_buf`.
+        }
+        let (stdout, out_trunc) = {
+            let guard = out_buf.lock().unwrap();
+            (String::from_utf8_lossy(&guard.0).into_owned(), guard.1)
+        };
+        let (stderr, err_trunc) = {
+            let guard = err_buf.lock().unwrap();
+            (String::from_utf8_lossy(&guard.0).into_owned(), guard.1)
+        };
 
         Ok(ExecOutput {
             exit_code,
@@ -374,31 +396,41 @@ fn kill_process_group(pid: Option<u32>) {
     }
 }
 
-async fn read_bounded<R: tokio::io::AsyncRead + Unpin>(
+async fn read_bounded_into<R: tokio::io::AsyncRead + Unpin>(
     reader: &mut R,
     max_bytes: usize,
-) -> (String, bool) {
-    let mut buf = Vec::with_capacity(max_bytes.min(64 * 1024));
+    dest: std::sync::Arc<std::sync::Mutex<(Vec<u8>, bool)>>,
+) {
     let mut chunk = [0u8; 8192];
-    let mut truncated = false;
     loop {
         match reader.read(&mut chunk).await {
             Ok(0) => break,
             Ok(n) => {
+                let mut guard = dest.lock().unwrap();
+                let (buf, truncated) = &mut *guard;
                 if buf.len() < max_bytes {
                     let take = (max_bytes - buf.len()).min(n);
                     buf.extend_from_slice(&chunk[..take]);
                     if take < n {
-                        truncated = true;
+                        *truncated = true;
                     }
                 } else {
-                    truncated = true;
+                    *truncated = true;
                 }
             }
             Err(_) => break,
         }
     }
-    (String::from_utf8_lossy(&buf).into_owned(), truncated)
+}
+
+async fn read_bounded<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> (String, bool) {
+    let dest = std::sync::Arc::new(std::sync::Mutex::new((Vec::new(), false)));
+    read_bounded_into(reader, max_bytes, dest.clone()).await;
+    let guard = dest.lock().unwrap();
+    (String::from_utf8_lossy(&guard.0).into_owned(), guard.1)
 }
 
 #[cfg(test)]
@@ -436,5 +468,22 @@ mod tests {
             .unwrap();
         assert!(to.timed_out);
         assert_eq!(to.exit_code, 124);
+
+        // Regression test: detached `setsid` grandchild holding stdout/stderr FDs open
+        // must not hang `LocalBackend::exec` past the drain grace period.
+        let detached = backend
+            .exec(ExecRequest {
+                command: "echo started; (setsid sleep 10 &) ; exit 0".into(),
+                cwd: dir.path().to_path_buf(),
+                env: HashMap::new(),
+                timeout_ms: 5_000,
+                max_output_bytes: 65_536,
+            })
+            .await
+            .unwrap();
+        assert_eq!(detached.exit_code, 0);
+        assert!(!detached.timed_out);
+        assert!(detached.stdout.contains("started"));
+        assert!(detached.duration_ms < 5_000);
     }
 }

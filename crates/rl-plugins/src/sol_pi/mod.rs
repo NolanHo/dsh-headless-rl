@@ -26,7 +26,10 @@ pub use economic_compact::{
 pub use evidence_reducer::{
     EvidenceReducerConfig, EvidenceReducerPlugin, RECEIPT_SCHEMA, ReducerMode,
 };
-pub use kagari_rl::{KagariConstitutionSection, RL_CONSTITUTION_TEXT, VerifyEditsPlugin};
+pub use kagari_rl::{
+    ConstitutionConfig, ConstitutionProfile, ExitGuardPlugin, KagariConstitutionSection,
+    RL_CONSTITUTION_TEXT, VerifyEditsPlugin, render_constitution,
+};
 pub use ledger::{EfficiencyLedger, EfficiencyLedgerConfig, EfficiencyLedgerEntry, EfficiencyLedgerSummary};
 pub use observation_pack::{
     ObsRecallTool, ObservationPackConfig, ObservationPackPlugin, ObservationPackStore,
@@ -46,7 +49,9 @@ pub struct SolPiConfig {
     pub enable_economic_compact: bool,
     pub economic_compact: EconomicCompactConfig,
     pub enable_kagari_constitution: bool,
+    pub constitution: ConstitutionConfig,
     pub enable_verify_edits: bool,
+    pub enable_exit_guard: bool,
     pub ledger: EfficiencyLedgerConfig,
 }
 
@@ -62,7 +67,9 @@ impl Default for SolPiConfig {
             enable_economic_compact: true,
             economic_compact: EconomicCompactConfig::default(),
             enable_kagari_constitution: true,
+            constitution: ConstitutionConfig::default(),
             enable_verify_edits: true,
+            enable_exit_guard: false,
             ledger: EfficiencyLedgerConfig::default(),
         }
     }
@@ -84,10 +91,23 @@ pub fn register_sol_pi(
     registry_handle: RegistryHandle,
     cfg: SolPiConfig,
 ) -> SolPiHandles {
+    register_sol_pi_with_jobs(registry, registry_handle, cfg, None)
+}
+
+/// Register all enabled SoL-Pi & Kagari RL modules onto `registry`, optionally wiring
+/// `running_jobs` into [`ExitGuardPlugin`].
+pub fn register_sol_pi_with_jobs(
+    registry: &mut PluginRegistry,
+    registry_handle: RegistryHandle,
+    cfg: SolPiConfig,
+    running_jobs: Option<Arc<dyn Fn() -> Vec<String> + Send + Sync>>,
+) -> SolPiHandles {
     let ledger = EfficiencyLedger::new(cfg.ledger);
 
     if cfg.enable_kagari_constitution {
-        registry.register_prompt_section(Arc::new(KagariConstitutionSection));
+        registry.register_prompt_section(Arc::new(KagariConstitutionSection::with_config(
+            cfg.constitution,
+        )));
     }
 
     if cfg.enable_action_fusion {
@@ -120,6 +140,12 @@ pub fn register_sol_pi(
         let ve = Arc::new(VerifyEditsPlugin::default());
         registry.register_post_tool(ve.clone());
         registry.register_turn_guard(ve);
+    }
+
+    if cfg.enable_exit_guard
+        && let Some(jobs_fn) = running_jobs
+    {
+        registry.register_turn_guard(Arc::new(ExitGuardPlugin::new(2, jobs_fn)));
     }
 
     let economic_controller = if cfg.enable_economic_compact {
