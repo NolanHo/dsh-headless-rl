@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 fn default_max_rounds() -> u32 {
-    8
+    3
 }
 
 /// Configuration for `GoalPlugin`.
@@ -32,6 +32,9 @@ pub struct GoalConfig {
     /// Optional acceptance criteria pre-seeded alongside `initial_goal`.
     #[serde(default)]
     pub success_criteria: Vec<String>,
+    /// When true (Pure-PTC mode), continuation reminders use `tools.goal(...)` syntax.
+    #[serde(default)]
+    pub ptc_mode: bool,
 }
 
 impl Default for GoalConfig {
@@ -40,6 +43,7 @@ impl Default for GoalConfig {
             max_rounds: default_max_rounds(),
             initial_goal: None,
             success_criteria: Vec::new(),
+            ptc_mode: false,
         }
     }
 }
@@ -383,31 +387,44 @@ impl PromptSection for GoalPromptSection {
         30
     }
 
-    fn render(&self, ctx: &ToolContext) -> Option<String> {
-        let (state, max_rounds) = self
-            .store
-            .with_session(&ctx.session_id, |s, cfg| (s.clone(), cfg.max_rounds));
+    fn render(&self, _ctx: &ToolContext) -> Option<String> {
+        // Keep the System Prompt 100% immutable across steps so KV-cache prefixes are never
+        // invalidated mid-episode. Only render pre-seeded static `initial_goal` (no mutable
+        // round counter); dynamically set goals live in the append-only conversation history
+        // and `GoalTurnGuard` continuation messages.
+        let cfg = &self.store.config;
+        let goal = cfg
+            .initial_goal
+            .as_deref()
+            .map(str::trim)
+            .filter(|g| !g.is_empty())?;
 
-        let goal = state.goal.as_deref()?;
-        if state.completed {
-            return None;
-        }
+        let complete_call = if cfg.ptc_mode {
+            "tools.goal(action=\"complete\", summary=\"...\")"
+        } else {
+            "goal(action=\"complete\", summary=\"...\")"
+        };
 
         let mut lines = vec![
             "<active_goal>".to_string(),
             format!("Goal: {goal}"),
-            format!("Round: {}/{max_rounds}", state.round),
+            format!("Max continuation rounds: {}", cfg.max_rounds),
         ];
-        if !state.criteria.is_empty() {
+        let criteria: Vec<&str> = cfg
+            .success_criteria
+            .iter()
+            .map(|c| c.trim())
+            .filter(|c| !c.is_empty())
+            .collect();
+        if !criteria.is_empty() {
             lines.push("Acceptance criteria:".to_string());
-            for criterion in &state.criteria {
+            for criterion in criteria {
                 lines.push(format!("- {criterion}"));
             }
         }
-        lines.push(
-            "Verify every criterion before finishing. Once satisfied, call `goal(action=\"complete\", summary=\"...\")`."
-                .to_string(),
-        );
+        lines.push(format!(
+            "Verify every criterion with observed command/test evidence before finishing. Once satisfied, call `{complete_call}`."
+        ));
         lines.push("</active_goal>".to_string());
         Some(lines.join("\n"))
     }
@@ -448,9 +465,14 @@ impl TurnGuard for GoalTurnGuard {
                     prompt.push_str(&format!("- {c}\n"));
                 }
             }
-            prompt.push_str(
-                "Continue working to verify all criteria, or call `goal(action=\"complete\", summary=\"...\")` if everything is already verified.",
-            );
+            let complete_call = if cfg.ptc_mode {
+                "tools.goal(action=\"complete\", summary=\"...\")"
+            } else {
+                "goal(action=\"complete\", summary=\"...\")"
+            };
+            prompt.push_str(&format!(
+                "Continue working to verify all criteria with real command/test output, or call `{complete_call}` citing observed verification evidence if everything is already verified."
+            ));
             TurnGuardDecision::ContinueWithMessage(prompt)
         });
 
@@ -508,16 +530,17 @@ mod tests {
             max_rounds: 5,
             initial_goal: Some("Implement feature X".to_string()),
             success_criteria: vec!["Unit tests pass".to_string(), "Zero warnings".to_string()],
+            ptc_mode: false,
         });
         let tool = plugin.tool();
         let prompt = plugin.prompt_section();
         let guard = plugin.turn_guard();
         let ctx = make_ctx(dir.path(), "goal-complete-session");
 
-        let rendered = prompt.render(&ctx).expect("active goal should render");
-        assert!(rendered.contains("Implement feature X"));
-        assert!(rendered.contains("Round: 0/5"));
-        assert!(rendered.contains("Unit tests pass"));
+        let rendered_before = prompt.render(&ctx).expect("static initial_goal should render");
+        assert!(rendered_before.contains("Implement feature X"));
+        assert!(rendered_before.contains("Max continuation rounds: 5"));
+        assert!(rendered_before.contains("Unit tests pass"));
 
         // First early stop attempt -> round 1/5 continuation.
         let d1 = guard.on_turn_end(&ctx, &[], Some("draft")).await.unwrap();
@@ -529,6 +552,9 @@ mod tests {
             other => panic!("expected ContinueWithMessage, got {other:?}"),
         }
 
+        // System prompt remains byte-identical across rounds to preserve KV-cache prefix.
+        assert_eq!(prompt.render(&ctx).as_deref(), Some(rendered_before.as_str()));
+
         // Complete the goal via tool.
         let complete_res = tool
             .execute(
@@ -539,8 +565,8 @@ mod tests {
             .unwrap();
         assert!(!complete_res.is_error);
 
-        // Prompt section suppresses completed goal; turn guard allows finish.
-        assert!(prompt.render(&ctx).is_none());
+        // Prompt section stays immutable for KV-cache; turn guard allows finish.
+        assert_eq!(prompt.render(&ctx).as_deref(), Some(rendered_before.as_str()));
         let d2 = guard.on_turn_end(&ctx, &[], Some("done")).await.unwrap();
         assert_eq!(d2, TurnGuardDecision::AllowFinish);
 
@@ -556,6 +582,7 @@ mod tests {
             max_rounds: 2,
             initial_goal: Some("Hard optimization".to_string()),
             success_criteria: vec!["Benchmark < 10ms".to_string()],
+            ptc_mode: false,
         });
         let guard = plugin.turn_guard();
         let ctx = make_ctx(dir.path(), "goal-max-rounds");
@@ -582,6 +609,7 @@ mod tests {
             max_rounds: 3,
             initial_goal: Some("Verify output".to_string()),
             success_criteria: vec!["Call goal complete".to_string()],
+            ptc_mode: false,
         });
 
         let mut reg = PluginRegistry::new();

@@ -601,10 +601,12 @@ impl PtcWorker {
         cwd: &Path,
         env: &HashMap<String, String>,
     ) -> Result<Self> {
+        // Bootstrap worker script over stdin so `ps aux` / `/proc/<pid>/cmdline` stays compact
+        // instead of dumping 7 KiB of worker source code into agent shell inspection output.
         let mut cmd = Command::new(python_bin);
         cmd.arg("-u")
             .arg("-c")
-            .arg(PTC_WORKER_SCRIPT)
+            .arg("import json,sys; exec(compile(json.loads(sys.stdin.readline()), '<ptc_worker>', 'exec'))")
             .current_dir(cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -625,10 +627,17 @@ impl PtcWorker {
         let mut child = cmd
             .spawn()
             .with_context(|| format!("failed to spawn PTC python worker ({python_bin})"))?;
-        let stdin = child
+        let mut stdin = child
             .stdin
             .take()
             .context("PTC python worker stdin pipe missing")?;
+        let mut bootstrap_line = serde_json::to_string(PTC_WORKER_SCRIPT)?;
+        bootstrap_line.push('\n');
+        stdin
+            .write_all(bootstrap_line.as_bytes())
+            .await
+            .context("failed to bootstrap PTC python worker script over stdin")?;
+        stdin.flush().await?;
         let stdout = child
             .stdout
             .take()

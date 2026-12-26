@@ -168,9 +168,13 @@ struct SharedEndpointArgs {
     #[arg(long)]
     ledger_path: Option<PathBuf>,
 
-    /// Constitution profile when `kagari_constitution` is enabled: `rl`, `ptc`, `kagari`, or `minimal`.
+    /// Constitution profile when `kagari_constitution` is enabled: `rl`, `ptc`, `kagari`, `kagari-ptc`, or `minimal`.
     #[arg(long, env = "DSH_RL_CONSTITUTION_PROFILE", default_value = "rl")]
     constitution_profile: String,
+
+    /// Opt-in: append mode-aware self-directed goal guidance to the constitution and ensure `goal` is enabled.
+    #[arg(long, env = "DSH_RL_SELF_GOAL", default_value_t = false)]
+    self_goal: bool,
 
     /// Constitution section IDs to omit (repeatable or comma-separated) for leave-one-section-out ablations.
     #[arg(long = "disable-constitution-section", value_delimiter = ',')]
@@ -261,7 +265,7 @@ enum Commands {
         goal: Option<String>,
 
         /// Maximum goal continuation rounds.
-        #[arg(long, default_value_t = 8)]
+        #[arg(long, default_value_t = 3)]
         goal_max_rounds: u32,
 
         /// Persist DSH Session v4 log (`.jsonl` or `.jsonl.zstd`).
@@ -620,6 +624,9 @@ fn resolve_plugin_switches(
     if parsed_ptc_mode != PtcMode::Off {
         switches.ptc = true;
     }
+    if defaults.self_goal {
+        switches.goal = true;
+    }
     let file_map = load_plugins_config(defaults.plugins_config.as_deref())?;
     switches.apply_overrides(&file_map, &defaults.disable_plugins, &defaults.enable_plugins)?;
     switches.apply_overrides(rpc_plugins, rpc_disable, rpc_enable)?;
@@ -695,7 +702,8 @@ async fn build_episode_runtime(
     let mut sol_pi_cfg = SolPiConfig::default();
     sol_pi_cfg.ledger.path = ledger_path;
     let mut effective_constitution = constitution;
-    if effective_constitution.profile == ConstitutionProfile::Ptc && ptc_mode == PtcMode::Off {
+    effective_constitution.ptc_mode = ptc_mode == PtcMode::Pure;
+    if effective_constitution.profile.is_ptc_syntax() && ptc_mode == PtcMode::Off {
         tracing::warn!(
             "PTC constitution requested with ptc_mode=off; falling back to `rl` constitution profile"
         );
@@ -756,6 +764,7 @@ async fn build_episode_runtime(
     tb_cfg.skills.roots = skill_roots;
     tb_cfg.goal.initial_goal = goal;
     tb_cfg.goal.max_rounds = goal_max_rounds;
+    tb_cfg.goal.ptc_mode = ptc_mode == PtcMode::Pure;
     switches.apply_to_tier_b(&mut tb_cfg);
     let tier_b = Some(register_tier_b(&mut registry, registry_handle.clone(), tb_cfg).await?);
 
@@ -976,7 +985,7 @@ async fn handle_rpc_request(
                     skill_roots,
                     default_mcp,
                     params.goal,
-                    params.goal_max_rounds.unwrap_or(8),
+                    params.goal_max_rounds.unwrap_or(3),
                     params
                         .compaction_trigger_tokens
                         .or(defaults.compaction_trigger_tokens),
@@ -991,6 +1000,8 @@ async fn handle_rpc_request(
                     ConstitutionConfig {
                         profile: ConstitutionProfile::parse(&defaults.constitution_profile)?,
                         disabled_sections: defaults.disable_constitution_sections.clone(),
+                        enable_self_goal: defaults.self_goal,
+                        ptc_mode: PtcMode::parse(&defaults.ptc_mode)? == PtcMode::Pure,
                     },
                     defaults.ledger_path.clone(),
                     scratch_dir.clone(),
@@ -1324,6 +1335,8 @@ async fn main() -> Result<()> {
                 ConstitutionConfig {
                     profile: ConstitutionProfile::parse(&endpoint.constitution_profile)?,
                     disabled_sections: endpoint.disable_constitution_sections.clone(),
+                    enable_self_goal: endpoint.self_goal,
+                    ptc_mode: PtcMode::parse(&endpoint.ptc_mode)? == PtcMode::Pure,
                 },
                 endpoint.ledger_path,
                 scratch.clone(),
@@ -1498,6 +1511,8 @@ async fn main() -> Result<()> {
                         ConstitutionConfig {
                             profile: ConstitutionProfile::parse(&ep.constitution_profile)?,
                             disabled_sections: ep.disable_constitution_sections.clone(),
+                            enable_self_goal: ep.self_goal,
+                            ptc_mode: PtcMode::parse(&ep.ptc_mode)? == PtcMode::Pure,
                         },
                         ep.ledger_path.clone(),
                         scratch.clone(),
@@ -1656,6 +1671,8 @@ async fn main() -> Result<()> {
                         ConstitutionConfig {
                             profile: ConstitutionProfile::parse(&ep.constitution_profile)?,
                             disabled_sections: ep.disable_constitution_sections.clone(),
+                            enable_self_goal: ep.self_goal,
+                            ptc_mode: PtcMode::parse(&ep.ptc_mode)? == PtcMode::Pure,
                         },
                         ep.ledger_path.clone(),
                         scratch.clone(),

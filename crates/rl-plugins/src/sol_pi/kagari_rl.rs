@@ -24,6 +24,8 @@ pub enum ConstitutionProfile {
     Ptc,
     /// Production `dsh-kagari` single-layer operating constitution (`kagari`).
     Kagari,
+    /// Mode-agnostic 7-section `kagari` persistence & evidence-honesty core adapted for Pure-PTC (`kagari-ptc`).
+    KagariPtc,
     /// Ultra-concise 5-bullet core engineering discipline (`minimal`, ~500 B).
     Minimal,
 }
@@ -34,9 +36,10 @@ impl ConstitutionProfile {
             "rl" | "kagari_rl" | "kagari-rl" => Ok(Self::Rl),
             "ptc" | "pure_ptc" | "pure-ptc" => Ok(Self::Ptc),
             "kagari" | "prod" | "production" | "full" => Ok(Self::Kagari),
+            "kagari_ptc" | "kagari-ptc" => Ok(Self::KagariPtc),
             "minimal" | "min" | "short" => Ok(Self::Minimal),
             other => bail!(
-                "unknown constitution profile {:?}; valid profiles: rl, ptc, kagari, minimal",
+                "unknown constitution profile {:?}; valid profiles: rl, ptc, kagari, kagari-ptc, minimal",
                 other
             ),
         }
@@ -47,19 +50,29 @@ impl ConstitutionProfile {
             Self::Rl => "rl",
             Self::Ptc => "ptc",
             Self::Kagari => "kagari",
+            Self::KagariPtc => "kagari-ptc",
             Self::Minimal => "minimal",
         }
     }
+
+    pub fn is_ptc_syntax(&self) -> bool {
+        matches!(self, Self::Ptc | Self::KagariPtc)
+    }
 }
 
-/// Configuration for `KagariConstitutionSection` supporting profile selection
-/// and leave-one-section-out ablations.
+/// Configuration for `KagariConstitutionSection` supporting profile selection,
+/// self-directed goal guidance, and leave-one-section-out ablations.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ConstitutionConfig {
     pub profile: ConstitutionProfile,
     /// Section IDs to omit when rendering the chosen constitution profile.
     pub disabled_sections: Vec<String>,
+    /// Opt-in: append mode-aware self-goal guidance instructing the agent to call `goal(action="set", ...)`
+    /// (or `tools.goal(...)` in PTC) on non-trivial long tasks so `GoalTurnGuard` prevents premature stops.
+    pub enable_self_goal: bool,
+    /// Render self-goal tool examples using Pure-PTC `tools.goal(...)` syntax.
+    pub ptc_mode: bool,
 }
 
 const RL_HEADER: &str = concat!(
@@ -249,6 +262,87 @@ const KAGARI_SECTIONS: &[(&str, &str)] = &[
     ),
 ];
 
+const KAGARI_PTC_HEADER: &str = concat!(
+    "# kagari PTC constitution\n\n",
+    "Portable operating principles for Programmatic Tool Calling (`run_code`). Host-enforced policy (sandbox, approvals, permissions, schemas) overrides prose."
+);
+
+const KAGARI_PTC_SECTIONS: &[(&str, &str)] = &[
+    (
+        "scope_precedence",
+        concat!(
+            "## Scope and precedence\n\n",
+            "1. Host-enforced policy (sandbox, approvals, permissions, schemas) wins over prose.\n",
+            "2. An active mode section overrides conflicting general guidance inside it.\n",
+            "3. Preset layer: this constitution; workspace, role, and MCP instructions add local rules and never repeal a rule above."
+        ),
+    ),
+    (
+        "evidence_honesty",
+        concat!(
+            "## Evidence and honesty\n\n",
+            "- Evidence comes from changed state, not memory: a passing linter is not runtime behavior, a unit test is not deployed integration, and \"should work\" is not evidence. Cite refutable proof (command + output, diff, log line); keep full logs on disk.\n",
+            "- Output is evidence: quote observed tool outputs directly; separate verified, executed-but-unverified, and not-done.\n",
+            "- Never self-report token usage or context pressure, and never estimate human time."
+        ),
+    ),
+    (
+        "persistence_budget",
+        concat!(
+            "## Persistence and budget\n\n",
+            "Exploratory work fails before it succeeds. Failure is expected and permitted:\n",
+            "a failed attempt is a data point, not a verdict, and the volume of negative\n",
+            "feedback is not by itself a verdict on the goal. Neither justifies trading the\n",
+            "task for an easier one.\n\n",
+            "- The owner keeps this work open-ended: no deadline, no token ceiling, no\n",
+            "  charge for tokens or time. Completion is the only objective, bounded by\n",
+            "  `## Evidence and honesty` and the host's limits, so effort is the cheap\n",
+            "  resource and a substitute that only looks finished is the expensive one."
+        ),
+    ),
+    (
+        "before_you_act",
+        concat!(
+            "## Before you act (PTC execution)\n\n",
+            "- Inspect, then judge: batch independent reads, searches, and probes inside one `run_code` script (or `batch_tools([...])` for concurrent host calls) and filter large outputs in Python before `print(...)`.\n",
+            "- Fix the source, not the symptom: trace the violated assumption; never add a masking workaround or weaken existing tests.\n",
+            "- Break debug spirals: after three consecutive failed edits on the same error, stop editing, name the suspect assumption, and isolate the failing contract.\n",
+            "- Edit files precisely via `tools.edit(...)`, `tools.apply_patch(...)`, or clean verified Python file writes, and verify with `git diff`. Pass Python keyword args with `=` (never JSON `:`), and prefer `tools.bash(command=\"...\")` for long builds/tests so the Python timeout clock pauses."
+        ),
+    ),
+    (
+        "hard_gates",
+        concat!(
+            "## Hard gates\n\n",
+            "- Never run `rm -rf /`, `chmod -R 777 /`, `pkill`, or `killall`. Terminate verified PIDs directly.\n",
+            "- Run non-interactive commands; use `tools.job_output(job_id=..., wait=True)` instead of `time.sleep` busy-polling; scope searches to known dirs rather than recursive `find /`."
+        ),
+    ),
+    (
+        "currency_isolation",
+        concat!(
+            "## Currency and test isolation\n\n",
+            "- Follow official documentation for the installed version; check installed metadata, CLI help, and local docs when remote docs are thin.\n",
+            "- Run the project's full relevant test suite and benchmark against baseline on optimization tasks; clean up temporary artifacts before finishing (leave required live services running when requested).\n",
+            "- Retrieve archived ObservationPack outputs via `tools.obs_recall(id=..., offset=0)` rather than re-running expensive commands."
+        ),
+    ),
+];
+
+const SELF_GOAL_STD_SECTION: &str = concat!(
+    "## Self-directed goal tracking (long-horizon anti-early-stop)\n\n",
+    "- When a task requires multi-file changes, builds/tests, performance benchmarking, or multiple coupled constraints, define an explicit goal upfront via `goal(action=\"set\", goal=\"...\", criteria=[\"<observable test/build/benchmark check>\", ...])`.\n",
+    "- Skip `goal` for trivial single-step lookups. Once set, the harness will remind you if you try to finish before completing every criterion.\n",
+    "- Only call `goal(action=\"complete\", summary=\"...\")` after running and observing passing verification commands for every criterion, citing the actual observed results."
+);
+
+const SELF_GOAL_PTC_SECTION: &str = concat!(
+    "## Self-directed goal tracking (long-horizon anti-early-stop)\n\n",
+    "- When a task requires multi-file changes, builds/tests, performance benchmarking, or multiple coupled constraints, define an explicit goal upfront via `tools.goal(action=\"set\", goal=\"...\", criteria=[\"<observable test/build/benchmark check>\", ...])`.\n",
+    "- Skip `tools.goal` for trivial single-step lookups. Once set, the harness will remind you if you try to finish before completing every criterion.\n",
+    "- Only call `tools.goal(action=\"complete\", summary=\"...\")` after running and observing passing verification commands for every criterion, citing the actual observed results."
+);
+
 const MINIMAL_HEADER: &str = "# Engineering principles";
 
 const MINIMAL_SECTIONS: &[(&str, &str)] = &[
@@ -303,12 +397,21 @@ pub fn render_constitution(cfg: &ConstitutionConfig) -> Option<String> {
         ConstitutionProfile::Rl => (RL_HEADER, RL_SECTIONS),
         ConstitutionProfile::Ptc => (PTC_HEADER, PTC_SECTIONS),
         ConstitutionProfile::Kagari => (KAGARI_HEADER, KAGARI_SECTIONS),
+        ConstitutionProfile::KagariPtc => (KAGARI_PTC_HEADER, KAGARI_PTC_SECTIONS),
         ConstitutionProfile::Minimal => (MINIMAL_HEADER, MINIMAL_SECTIONS),
     };
-    let active: Vec<&str> = sections
+    let mut active: Vec<&str> = sections
         .iter()
         .filter_map(|(id, body)| (!disabled.contains(*id)).then_some(*body))
         .collect();
+    if cfg.enable_self_goal && !disabled.contains("self_goal") {
+        let use_ptc = cfg.ptc_mode || cfg.profile.is_ptc_syntax();
+        active.push(if use_ptc {
+            SELF_GOAL_PTC_SECTION
+        } else {
+            SELF_GOAL_STD_SECTION
+        });
+    }
     if active.is_empty() {
         return None;
     }
@@ -672,6 +775,7 @@ mod tests {
         let dropped = render_constitution(&ConstitutionConfig {
             profile: ConstitutionProfile::Kagari,
             disabled_sections: vec!["persistence_budget".into()],
+            ..Default::default()
         })
         .unwrap();
         assert!(dropped.contains("## Evidence and honesty"));
@@ -680,6 +784,7 @@ mod tests {
         let ptc = render_constitution(&ConstitutionConfig {
             profile: ConstitutionProfile::Ptc,
             disabled_sections: Vec::new(),
+            ..Default::default()
         })
         .unwrap();
         assert_eq!(ConstitutionProfile::parse("ptc").unwrap(), ConstitutionProfile::Ptc);
@@ -688,6 +793,21 @@ mod tests {
         assert!(ptc.contains("tools.bash(command="));
         assert!(!ptc.contains("{ job_id:"));
         assert!(!ptc.contains("{ id:"));
+
+        let kagari_ptc = render_constitution(&ConstitutionConfig {
+            profile: ConstitutionProfile::KagariPtc,
+            enable_self_goal: true,
+            ptc_mode: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            ConstitutionProfile::parse("kagari-ptc").unwrap(),
+            ConstitutionProfile::KagariPtc
+        );
+        assert!(kagari_ptc.contains("## Persistence and budget"));
+        assert!(kagari_ptc.contains("tools.goal(action=\"set\""));
+        assert!(kagari_ptc.contains("tools.obs_recall(id="));
     }
 
     #[tokio::test]
