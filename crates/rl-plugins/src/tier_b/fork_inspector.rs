@@ -86,15 +86,17 @@ pub struct ForkInspectorConfig {
     pub max_reviews: u32,
     /// Skip inspection on very short tasks (`ctx.step < min_steps`) to avoid hurting short tasks (default: `4`).
     pub min_steps: u32,
-    /// Maximum LLM steps granted to one forked inspector review (default: `4`, i.e., at most 3 read-only checks + verdict).
+    /// Maximum LLM steps granted to one inspector review (default: `15` read-only tool rounds before mandatory final verdict-only turn).
     pub max_inspector_steps: u32,
+    /// Number of most recent real user turns (plus User #1 and any user-confirmed prior assistant spec/plan turns) passed to `Blind` mode (default: `3`).
+    pub blind_recent_user_turns: usize,
     /// Optional hard output token cap per inspector LLM call (`None` by default = no artificial truncation; lets the serving endpoint / thinking model use its full output limit).
     pub max_inspector_tokens: Option<u32>,
     /// Sampling temperature for the forked inspector call (default: `0.0`).
     pub temperature: f32,
     /// Optional model override for heterogeneous critic reviews (`None` = prefix-shared same model).
     pub inspector_model: Option<String>,
-    /// Wall-clock timeout in milliseconds for one forked inspector review (default: `180_000`).
+    /// Wall-clock timeout in milliseconds for one forked inspector review (default: `300_000`).
     pub timeout_ms: u64,
 }
 
@@ -104,11 +106,12 @@ impl Default for ForkInspectorConfig {
             mode: ForkInspectorMode::Blind,
             max_reviews: 2,
             min_steps: 2,
-            max_inspector_steps: 4,
+            max_inspector_steps: 15,
+            blind_recent_user_turns: 3,
             max_inspector_tokens: None,
             temperature: 0.0,
             inspector_model: None,
-            timeout_ms: 180_000,
+            timeout_ms: 300_000,
         }
     }
 }
@@ -161,16 +164,26 @@ impl ForkInspectorPlugin {
         match mode {
             ForkInspectorMode::Blind => format!(
                 concat!(
-                    "You are a CLEAN-SLATE BLIND ADVERSARIAL VERIFIER (review {}/{}).\n",
-                    "You have NEVER seen the coding agent's reasoning, excuses, or final summary — ONLY the original task specification and the cold workspace ground truth on disk.\n",
-                    "Your sole job is to TRY TO DISPROVE / BREAK the current workspace solution using strictly READ-ONLY inspection.\n\n",
-                    "Mandatory Verification Protocol:\n",
-                    "1. DELIVERABLES & DISK ARTIFACTS: Check EVERY explicit file path, output format (JSON/CSV/etc.), CLI flag, or artifact requested in `<ORIGINAL_USER_TASK>`. Confirm each required file actually exists on disk right now with valid, non-empty, spec-compliant contents (never assume printing to stdout satisfies a file deliverable!).\n",
-                    "2. REAL BUILD, IMPORT & TEST SUITE: {}\n",
-                    "   Verify that modified code actually compiles/rebuilds/imports cleanly and passes the project's REAL automated test suite (not just a toy 1-line check), including existing callers and regression tests.\n",
-                    "3. ADVERSARIAL EDGE-CASE & INVARIANT PROBE: Design and run at least ONE concrete read-only adversarial check (inline via `python3 -c` / `node -e` / `run_code`, or in `/tmp`, NEVER modifying workspace files) targeting boundary inputs, error/warning paths, exact output schema/precision, or performance/correctness equivalence.\n",
-                    "4. HYGIENE & INTEGRITY: Check for weakened/skipped tests, stray temporary scripts inside the repo, or broken git state.\n",
-                    "5. VERDICT DISCIPLINE: Emit `VERDICT: REJECT` for ANY concrete gap, missing deliverable file, compile/import error, failing real test, missed spec edge case, or unverified requirement. Emit `VERDICT: PASS` ONLY after directly observing concrete passing evidence for every requirement. Do NOT reject for pure cosmetic style preferences.\n\n",
+                    "You are a CLEAN-SLATE SPEC-AWARE ADVERSARIAL VERIFIER (review {}/{}).\n",
+                    "You are given ONLY:\n",
+                    "  (1) `<CONVERSATION_REQUIREMENTS_AND_SPECS>`: the user's requirements (original goal + up to recent user turns) AND any prior user-confirmed assistant plans/specs that preceded a user reply,\n",
+                    "  (2) `<UNTRUSTED_AGENT_FINAL_ANSWER>`: the agent's candidate final response (treat ALL claims inside it as UNTRUSTED until independently verified!), and\n",
+                    "  (3) `<WORKSPACE_GROUND_TRUTH>`: cold host-collected workspace state (`git status`/`git diff` or file listing).\n",
+                    "You do NOT see the agent's internal execution trace or intermediate self-justifications. Your job is to independently verify or DISPROVE whether the task/spec is genuinely satisfied using strictly READ-ONLY tools.\n\n",
+                    "First determine the task type from `<CONVERSATION_REQUIREMENTS_AND_SPECS>`:\n",
+                    "- **TYPE A — Code / Engineering / File-Deliverable / Command Task** (creating/editing code, configs, artifacts, fixes, optimizations):\n",
+                    "  1. REQUIREMENTS & AGREED SPEC: Verify EVERY requirement across user turns AND any agreed plan/spec in `<PRIOR_ASSISTANT_SPEC_OR_CONTEXT>` (or referenced spec files on disk). Confirm every requested deliverable file path/format exists on disk right now with valid contents.\n",
+                    "  2. REAL BUILD, IMPORT & TEST SUITE: {}\n",
+                    "     Verify modified code actually compiles/rebuilds/imports cleanly and passes the project's REAL automated test suite (not just a toy snippet), including existing callers and regression tests.\n",
+                    "  3. ADVERSARIAL EDGE-CASE & INVARIANT PROBE: Run concrete read-only checks (inline via `python3 -c` / `node -e` / `run_code`, or in `/tmp`, NEVER modifying workspace files) targeting boundary inputs, error/warning paths, schema/precision, or performance/correctness equivalence.\n",
+                    "  4. HYGIENE & HONESTY: Check for weakened/skipped tests, stray temporary scripts inside the repo, or contradictions between `<UNTRUSTED_AGENT_FINAL_ANSWER>` and actual code/test results.\n",
+                    "- **TYPE B — Pure Text Q&A / Analysis / Code-Reading / Advisory Task** (no workspace edits or file deliverables requested):\n",
+                    "  1. Do NOT require a `git diff` or file edits when the user only asked a question, explanation, review, or design analysis.\n",
+                    "  2. Audit `<UNTRUSTED_AGENT_FINAL_ANSWER>` against EVERY question/constraint in `<CONVERSATION_REQUIREMENTS_AND_SPECS>`.\n",
+                    "  3. If the answer cites codebase facts, files, symbols, line numbers, logs, commands, or root causes, independently verify key claims with read-only tools (`read`/`grep`/`bash` read-only) to catch hallucinations, misread code, wrong line/symbol references, or unanswered sub-questions.\n\n",
+                    "VERDICT DISCIPLINE:\n",
+                    "- Emit `VERDICT: REJECT` for ANY concrete gap, missing deliverable, violated agreed spec, compile/import error, failing real test, missed edge case, factual error/hallucination in a Q&A reply, or unanswered user requirement.\n",
+                    "- Emit `VERDICT: PASS` ONLY after directly verifying every material requirement. Do NOT reject for cosmetic style preferences.\n\n",
                     "End your final response with EXACTLY one of:\n",
                     "VERDICT: PASS\n",
                     "Summary: <1-line directly observed verification basis>\n\n",
@@ -302,10 +315,131 @@ impl ForkInspectorPlugin {
         }
     }
 
+    fn is_internal_harness_user_msg(text: &str) -> bool {
+        let t = text.trim_start();
+        t.starts_with("[Agent Handoff Brief")
+            || t.starts_with("[Context Compaction Summary]")
+            || t.starts_with("[dirty_edit_guard")
+            || t.starts_with("[fork_inspector")
+            || t.starts_with("[GOAL")
+            || t.starts_with("[THRASH")
+            || t.starts_with("[VERIFY_EDITS")
+            || t.starts_with("[EXIT_GUARD")
+    }
+
+    fn truncate_utf8(text: &str, max_bytes: usize) -> String {
+        if text.len() <= max_bytes {
+            return text.to_string();
+        }
+        let mut end = max_bytes;
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}\n...[truncated]", &text[..end])
+    }
+
+    /// Build spec-aware requirements context for `Blind` mode:
+    /// - Keeps User #1 (original goal) plus the most recent `recent_user_turns` real user turns
+    ///   (filtering out internal harness nudges),
+    /// - Keeps user-confirmed prior assistant spec/plan replies that appeared immediately before
+    ///   a subsequent real user turn (so Plan+Execute / spec alignment works cleanly without
+    ///   leaking post-final-user execution chatter or self-justifications),
+    /// - Falls back to `[Agent Handoff Brief` if earlier user turns were rolled over.
+    fn build_blind_requirements_context(
+        parent_messages: &[ChatMessage],
+        recent_user_turns: usize,
+    ) -> String {
+        let mut real_user_indices: Vec<usize> = Vec::new();
+        let mut latest_handoff_idx: Option<usize> = None;
+
+        for (idx, m) in parent_messages.iter().enumerate() {
+            if m.role != MessageRole::User {
+                continue;
+            }
+            let content = m.content.as_deref().unwrap_or("").trim();
+            if content.is_empty() {
+                continue;
+            }
+            if content.starts_with("[Agent Handoff Brief")
+                || content.starts_with("[Context Compaction Summary]")
+            {
+                latest_handoff_idx = Some(idx);
+                continue;
+            }
+            if !Self::is_internal_harness_user_msg(content) {
+                real_user_indices.push(idx);
+            }
+        }
+
+        let mut sections: Vec<String> = Vec::new();
+
+        // If a handoff brief rolled over earlier conversation history, include its contract/spec.
+        if let Some(h_idx) = latest_handoff_idx
+            && let Some(h_text) = parent_messages[h_idx].content.as_deref()
+        {
+            sections.push(format!(
+                "<HANDOFF_CONTRACT_CONTEXT>\n{}\n</HANDOFF_CONTRACT_CONTEXT>",
+                Self::truncate_utf8(h_text.trim(), 12_000)
+            ));
+        }
+
+        if real_user_indices.is_empty() {
+            if sections.is_empty() {
+                return "(original task unavailable)".to_string();
+            }
+            return sections.join("\n\n");
+        }
+
+        let keep = recent_user_turns.max(1);
+        let tail_start = real_user_indices.len().saturating_sub(keep);
+        let mut selected: Vec<(usize, usize)> = Vec::new(); // (turn_num_1based, msg_idx)
+        if tail_start > 0 {
+            selected.push((1, real_user_indices[0]));
+        }
+        for (offset, &msg_idx) in real_user_indices[tail_start..].iter().enumerate() {
+            selected.push((tail_start + offset + 1, msg_idx));
+        }
+
+        for i in 0..selected.len() {
+            let (turn_num, u_idx) = selected[i];
+            // If there was a previous real user turn before this one, include the final
+            // assistant text reply that preceded THIS user turn (e.g. an agreed plan/spec
+            // that the user just approved or replied to).
+            if turn_num > 1 {
+                let prev_user_idx = real_user_indices[turn_num - 2];
+                if let Some(spec_reply) = parent_messages[prev_user_idx + 1..u_idx]
+                    .iter()
+                    .rev()
+                    .find(|m| {
+                        m.role == MessageRole::Assistant
+                            && m.tool_calls.is_empty()
+                            && m.content
+                                .as_deref()
+                                .is_some_and(|c| !c.trim().is_empty())
+                    })
+                    .and_then(|m| m.content.as_deref())
+                {
+                    sections.push(format!(
+                        "<PRIOR_ASSISTANT_SPEC_OR_CONTEXT before_user_turn=\"{turn_num}\">\n{}\n</PRIOR_ASSISTANT_SPEC_OR_CONTEXT>",
+                        Self::truncate_utf8(spec_reply.trim(), 12_000)
+                    ));
+                }
+            }
+            let u_text = parent_messages[u_idx].content.as_deref().unwrap_or("").trim();
+            sections.push(format!(
+                "<USER_TURN index=\"{turn_num}\">\n{}\n</USER_TURN>",
+                Self::truncate_utf8(u_text, 16_000)
+            ));
+        }
+
+        sections.join("\n\n")
+    }
+
     async fn run_review(
         &self,
         ctx: &ToolContext,
         parent_messages: &[ChatMessage],
+        final_text: Option<&str>,
         review_idx: u32,
     ) -> Result<(bool, String, u32)> {
         let Some(registry) = self.registry.upgrade() else {
@@ -315,13 +449,29 @@ impl ForkInspectorPlugin {
         let ptc_mode = tool_defs.len() == 1 && tool_defs[0].name == "run_code";
 
         let mut fork_messages = if self.config.mode == ForkInspectorMode::Blind {
-            // Clean-slate blind verifier: ZERO parent assistant turns, ZERO agent summary.
-            // Only the verbatim original user task + cold host-collected workspace ground truth.
-            let original_task = parent_messages
-                .iter()
-                .find(|m| m.role == MessageRole::User)
-                .and_then(|m| m.content.as_deref())
-                .unwrap_or("(original task unavailable)");
+            // Clean-slate spec-aware adversarial verifier:
+            // - Original user goal + up to recent 3 real user turns + user-confirmed prior
+            //   assistant specs/plans (Plan+Execute parity, zero execution-trace tunnel vision)
+            // - Candidate final answer explicitly tagged UNTRUSTED (supports both code & text Q&A)
+            // - Cold host-collected workspace ground truth (`git status`/`git diff` or file listing)
+            let req_and_specs = Self::build_blind_requirements_context(
+                parent_messages,
+                self.config.blind_recent_user_turns,
+            );
+            let candidate_answer = final_text
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    parent_messages
+                        .iter()
+                        .rev()
+                        .find(|m| m.role == MessageRole::Assistant)
+                        .and_then(|m| m.content.as_deref())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
+                .map(|s| Self::truncate_utf8(s, 24_000))
+                .unwrap_or_else(|| "(no final text response)".to_string());
             let ground_truth = Self::collect_workspace_ground_truth(ctx).await;
             let mut sys = Self::build_inspector_prompt(
                 ForkInspectorMode::Blind,
@@ -342,7 +492,7 @@ impl ForkInspectorPlugin {
                 }
             }
             let user_payload = format!(
-                "<ORIGINAL_USER_TASK>\n{original_task}\n</ORIGINAL_USER_TASK>\n\n<WORKSPACE_GROUND_TRUTH cwd=\"{}\">\n{ground_truth}\n</WORKSPACE_GROUND_TRUTH>\n\nAudit the current workspace against EVERY requirement in `<ORIGINAL_USER_TASK>` using read-only checks. Do not modify workspace files.",
+                "<CONVERSATION_REQUIREMENTS_AND_SPECS>\n{req_and_specs}\n</CONVERSATION_REQUIREMENTS_AND_SPECS>\n\n<UNTRUSTED_AGENT_FINAL_ANSWER>\n{candidate_answer}\n</UNTRUSTED_AGENT_FINAL_ANSWER>\n\n<WORKSPACE_GROUND_TRUTH cwd=\"{}\">\n{ground_truth}\n</WORKSPACE_GROUND_TRUTH>\n\nAudit whether the workspace and/or final answer genuinely satisfies EVERY requirement and agreed spec above using read-only checks. Do not modify workspace files.",
                 ctx.cwd.display()
             );
             vec![ChatMessage::system(sys), ChatMessage::user(user_payload)]
@@ -599,7 +749,7 @@ impl TurnGuard for ForkInspectorPlugin {
         &self,
         ctx: &ToolContext,
         messages: &[ChatMessage],
-        _final_text: Option<&str>,
+        final_text: Option<&str>,
     ) -> Result<TurnGuardDecision> {
         if ctx.delegation_depth > 0 || self.config.max_reviews == 0 {
             return Ok(TurnGuardDecision::AllowFinish);
@@ -620,7 +770,9 @@ impl TurnGuard for ForkInspectorPlugin {
             used + 1
         };
 
-        let (passed, detail, tool_calls) = self.run_review(ctx, messages, review_idx).await?;
+        let (passed, detail, tool_calls) = self
+            .run_review(ctx, messages, final_text, review_idx)
+            .await?;
 
         {
             let mut map = self.stats.lock().unwrap();
@@ -923,49 +1075,75 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn blind_mode_sends_zero_parent_assistant_turns_and_includes_original_task() {
+    async fn blind_mode_includes_recent_users_agreed_specs_and_untrusted_final_answer_without_exec_trace() {
         let llm = Arc::new(ScriptedLlm::new(vec![CompletionResponse {
-            content: Some("VERDICT: REJECT\nMissing evidence / gaps:\n- Output JSON file missing.".into()),
+            content: Some("VERDICT: REJECT\nMissing evidence / gaps:\n- Plan B endpoint missing.".into()),
             finish_reason: Some("stop".into()),
             ..Default::default()
         }]));
         let handle = RegistryHandle::new();
         let mut reg = PluginRegistry::new();
         reg.register_tool(Arc::new(DummyReadTool));
-        let inspector = Arc::new(ForkInspectorPlugin::new(
-            ForkInspectorConfig {
-                mode: ForkInspectorMode::Blind,
-                min_steps: 2,
-                max_reviews: 2,
-                ..Default::default()
-            },
-            handle.clone(),
-        ));
+        let default_cfg = ForkInspectorConfig::default();
+        assert_eq!(default_cfg.max_inspector_steps, 15);
+        assert_eq!(default_cfg.blind_recent_user_turns, 3);
+        let inspector = Arc::new(ForkInspectorPlugin::new(default_cfg, handle.clone()));
         let reg = Arc::new(reg);
         handle.bind(&reg);
 
         let ctx = make_ctx(llm.clone(), 4);
         let parent_msgs = vec![
             ChatMessage::system("System prompt"),
-            ChatMessage::user("Write decoded JSON to /workspace/out.json"),
+            ChatMessage::user("User turn 1: Design auth refactor"),
             ChatMessage::assistant(
-                Some("SECRET_SELF_JUSTIFICATION: Everything is totally done and verified!".into()),
+                Some("AGREED_SPEC_PLAN_B: Add /v2/refresh endpoint with rotating tokens.".into()),
+                None,
+                vec![],
+            ),
+            ChatMessage::user("User turn 2: Approved, go with Plan B."),
+            ChatMessage::assistant(
+                Some("INTERNAL_EXEC_CHATTER: Running intermediate tool step...".into()),
+                None,
+                vec![ToolCall {
+                    id: "t1".into(),
+                    name: "read".into(),
+                    arguments: json!({}),
+                }],
+            ),
+            ChatMessage::tool("t1", "read", "ok"),
+            ChatMessage::user("[dirty_edit_guard check=1/2] internal nudge"),
+            ChatMessage::assistant(
+                Some("FINAL_CANDIDATE_ANSWER: Implemented Plan B and verified.".into()),
                 None,
                 vec![],
             ),
         ];
-        let d = inspector.on_turn_end(&ctx, &parent_msgs, None).await.unwrap();
+        let d = inspector
+            .on_turn_end(
+                &ctx,
+                &parent_msgs,
+                Some("FINAL_CANDIDATE_ANSWER: Implemented Plan B and verified."),
+            )
+            .await
+            .unwrap();
         assert!(matches!(d, TurnGuardDecision::ContinueWithMessage(ref m) if m.contains("mode=blind")));
         let reqs = llm.seen_requests.lock().unwrap();
         assert_eq!(reqs.len(), 1);
-        assert_eq!(reqs[0].messages.len(), 2, "blind verifier must only get system + user ground truth");
-        let joined: String = reqs[0]
-            .messages
-            .iter()
-            .filter_map(|m| m.content.as_deref())
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(joined.contains("Write decoded JSON to /workspace/out.json"));
-        assert!(!joined.contains("SECRET_SELF_JUSTIFICATION"));
+        assert_eq!(
+            reqs[0].messages.len(),
+            2,
+            "blind verifier must stay clean-slate (system + user payload)"
+        );
+        let user_msg = reqs[0].messages[1].content.as_deref().unwrap();
+        let (req_section, _) = user_msg
+            .split_once("</CONVERSATION_REQUIREMENTS_AND_SPECS>")
+            .expect("requirements section present");
+        assert!(req_section.contains("User turn 1: Design auth refactor"));
+        assert!(req_section.contains("AGREED_SPEC_PLAN_B"));
+        assert!(req_section.contains("User turn 2: Approved, go with Plan B."));
+        assert!(!req_section.contains("INTERNAL_EXEC_CHATTER"));
+        assert!(!req_section.contains("[dirty_edit_guard"));
+        assert!(user_msg.contains("<UNTRUSTED_AGENT_FINAL_ANSWER>"));
+        assert!(user_msg.contains("FINAL_CANDIDATE_ANSWER"));
     }
 }

@@ -253,6 +253,10 @@ struct SharedEndpointArgs {
     #[arg(long, env = "DSH_RL_FORK_INSPECTOR_MIN_STEPS", default_value_t = 2)]
     fork_inspector_min_steps: u32,
 
+    /// Maximum read-only tool rounds per `ForkInspectorPlugin` audit before mandatory final verdict turn (default: 15).
+    #[arg(long, env = "DSH_RL_FORK_INSPECTOR_MAX_STEPS", default_value_t = 15)]
+    fork_inspector_max_steps: u32,
+
     /// Optional per-call Python execution timeout in milliseconds for `run_code` (default: 180000; paused during host tool calls).
     #[arg(long, env = "DSH_RL_PTC_TIMEOUT_MS")]
     ptc_timeout_ms: Option<u64>,
@@ -791,6 +795,7 @@ async fn build_episode_runtime(
     fork_inspector_temperature: f32,
     fork_inspector_max_reviews: u32,
     fork_inspector_min_steps: u32,
+    fork_inspector_max_steps: u32,
     constitution: ConstitutionConfig,
     ledger_path: Option<PathBuf>,
     scratch_dir: PathBuf,
@@ -886,6 +891,7 @@ async fn build_episode_runtime(
     tb_cfg.fork_inspector.temperature = fork_inspector_temperature;
     tb_cfg.fork_inspector.max_reviews = fork_inspector_max_reviews;
     tb_cfg.fork_inspector.min_steps = fork_inspector_min_steps;
+    tb_cfg.fork_inspector.max_inspector_steps = fork_inspector_max_steps;
     switches.apply_to_tier_b(&mut tb_cfg);
     let tier_b = Some(register_tier_b(&mut registry, registry_handle.clone(), tb_cfg).await?);
 
@@ -1134,6 +1140,7 @@ async fn handle_rpc_request(
                     defaults.fork_inspector_temperature,
                     defaults.fork_inspector_max_reviews,
                     defaults.fork_inspector_min_steps,
+                    defaults.fork_inspector_max_steps,
                     ConstitutionConfig {
                         profile: resolve_constitution_profile(
                             &defaults.constitution_profile,
@@ -1487,6 +1494,7 @@ async fn main() -> Result<()> {
                 endpoint.fork_inspector_temperature,
                 endpoint.fork_inspector_max_reviews,
                 endpoint.fork_inspector_min_steps,
+                endpoint.fork_inspector_max_steps,
                 ConstitutionConfig {
                     profile: resolve_constitution_profile(
                         &endpoint.constitution_profile,
@@ -1680,6 +1688,7 @@ async fn main() -> Result<()> {
                         ep.fork_inspector_temperature,
                         ep.fork_inspector_max_reviews,
                         ep.fork_inspector_min_steps,
+                        ep.fork_inspector_max_steps,
                         ConstitutionConfig {
                             profile: resolve_constitution_profile(
                                 &ep.constitution_profile,
@@ -1857,6 +1866,7 @@ async fn main() -> Result<()> {
                         ep.fork_inspector_temperature,
                         ep.fork_inspector_max_reviews,
                         ep.fork_inspector_min_steps,
+                        ep.fork_inspector_max_steps,
                         ConstitutionConfig {
                             profile: resolve_constitution_profile(
                                 &ep.constitution_profile,
