@@ -167,9 +167,10 @@ impl ForkInspectorPlugin {
                     "  (1) `<SESSION_TURN_INDEX>`: a compact index of every `user` and `assistant` turn in the conversation (plus the latest user turn verbatim),\n",
                     "  (2) `<UNTRUSTED_AGENT_FINAL_ANSWER>`: the agent's candidate final reply (treat ALL claims inside it as UNTRUSTED until independently verified!), and\n",
                     "  (3) `<WORKSPACE_GROUND_TRUTH>`: cold host-collected workspace state (`git status`/`git diff` or file listing).\n\n",
-                    "On-Demand History Inspection Tool (`read_session_turns`):\n",
-                    "- You have FULL read-only access to the conversation history via `read_session_turns` (`indices`, `start`/`end`, `roles`, `query`, `include_tool_calls`).\n",
-                    "- Whenever requirements, agreed plans/specs, or follow-up constraints live in earlier `user` OR `assistant` turns (e.g. Plan+Execute / spec alignment / multi-turn refinements), call `read_session_turns` to read whichever turns you need!\n",
+                    "On-Demand History Browser (`read_session_turns`):\n",
+                    "- You have FULL read-only access to the conversation history via `read_session_turns`.\n",
+                    "- Flip pages upward from the bottom just like a human scrolling up (`{{limit: 6}}` -> `{{before: <first_idx>, limit: 6}}`), scroll downward (`after`), jump to exact `indices` / `start`..`end`, filter by `roles`, or search with `query`.\n",
+                    "- Whenever requirements, agreed plans/specs, or follow-up constraints live in earlier `user` OR `assistant` turns (e.g. Plan+Execute / spec alignment / multi-turn refinements), scroll or jump directly to them with `read_session_turns`!\n",
                     "- Do NOT waste context reading irrelevant tool-call noise unless you specifically want to verify what command ran.\n\n",
                     "Audit Protocol (determine task type from the user's turns & any agreed spec):\n",
                     "- **TYPE A — Code / Engineering / File-Deliverable / Command Task** (creating/editing code, configs, artifacts, fixes, optimizations):\n",
@@ -330,10 +331,26 @@ impl ForkInspectorPlugin {
     fn read_session_turns_tool_def() -> ToolDefinition {
         ToolDefinition {
             name: "read_session_turns".to_string(),
-            description: "Read-only inspection of parent conversation history (`user`, `assistant`, or `tool` messages) by message index, range, role filter, or keyword query. Use this to inspect any earlier user prompt, assistant plan/spec, or tool output on demand.".to_string(),
+            description: "Read-only paginated browser for parent conversation history (`user`, `assistant`, or `tool` messages). Supports human-style scrolling up/down page by page (`before`/`after` + `limit`), exact `indices`, `[start, end]` ranges, `roles` filtering, or `query` keyword search.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
+                    "before": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Scroll UP (older): return up to `limit` matching turns strictly before this message index (like scrolling up in chat)."
+                    },
+                    "after": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Scroll DOWN (newer): return up to `limit` matching turns strictly after this message index."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 20,
+                        "description": "Page size (number of turns per call; default: 6)."
+                    },
                     "indices": {
                         "type": "array",
                         "items": { "type": "integer", "minimum": 0 },
@@ -342,12 +359,12 @@ impl ForkInspectorPlugin {
                     "start": {
                         "type": "integer",
                         "minimum": 0,
-                        "description": "Inclusive start message index (used with `end` for a slice)."
+                        "description": "Inclusive start message index (used with `end` for a range)."
                     },
                     "end": {
                         "type": "integer",
                         "minimum": 0,
-                        "description": "Inclusive end message index (default: start + 5)."
+                        "description": "Inclusive end message index (default: start + limit - 1)."
                     },
                     "roles": {
                         "type": "array",
@@ -456,6 +473,11 @@ impl ForkInspectorPlugin {
             .get("include_tool_calls")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
+        let limit = args
+            .get("limit")
+            .and_then(|v| v.as_u64())
+            .map(|v| (v as usize).clamp(1, 20))
+            .unwrap_or(6);
         let roles_filter: Vec<String> = args
             .get("roles")
             .and_then(|v| v.as_array())
@@ -471,49 +493,21 @@ impl ForkInspectorPlugin {
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty());
 
-        let mut target_indices: Vec<usize> = Vec::new();
-        if let Some(arr) = args.get("indices").and_then(|v| v.as_array()) {
-            for item in arr {
-                if let Some(i) = item.as_u64() {
-                    let idx = i as usize;
-                    if idx < parent_messages.len() && !target_indices.contains(&idx) {
-                        target_indices.push(idx);
-                    }
-                }
-            }
-        } else if let Some(start) = args.get("start").and_then(|v| v.as_u64()) {
-            let s = (start as usize).min(parent_messages.len().saturating_sub(1));
-            let e = args
-                .get("end")
-                .and_then(|v| v.as_u64())
-                .map(|v| v as usize)
-                .unwrap_or_else(|| s.saturating_add(5))
-                .min(parent_messages.len().saturating_sub(1));
-            for idx in s..=e {
-                target_indices.push(idx);
-            }
-        } else {
-            for idx in 0..parent_messages.len() {
-                target_indices.push(idx);
-            }
-        }
-
-        let mut out = String::new();
-        let mut matched = 0usize;
-        let max_total_bytes = 48 * 1024;
-
-        for idx in target_indices {
+        let matches_filters = |idx: usize, skip_role_filter: bool| -> bool {
             let m = &parent_messages[idx];
             let role = match m.role {
-                MessageRole::System => continue,
+                MessageRole::System => return false,
                 MessageRole::User => "user",
                 MessageRole::Assistant => "assistant",
                 MessageRole::Tool => "tool",
             };
-            if args.get("indices").is_none() && !roles_filter.iter().any(|r| r == role) {
-                continue;
+            if !skip_role_filter && !roles_filter.iter().any(|r| r == role) {
+                return false;
             }
             let content = m.content.as_deref().unwrap_or("");
+            if !include_tool_calls && role == "assistant" && content.trim().is_empty() && !m.tool_calls.is_empty() {
+                return false;
+            }
             if let Some(q) = &query {
                 let mut hay = content.to_ascii_lowercase();
                 if include_tool_calls {
@@ -525,10 +519,80 @@ impl ForkInspectorPlugin {
                     }
                 }
                 if !hay.contains(q) {
-                    continue;
+                    return false;
                 }
             }
+            true
+        };
 
+        // Collect all eligible indices according to requested navigation mode:
+        // 1. Explicit `indices`
+        // 2. Explicit `[start, end]` range
+        // 3. Scroll UP (`before`) or default tail page (like scrolling up from the latest message)
+        // 4. Scroll DOWN (`after`)
+        let mut selected: Vec<usize> = Vec::new();
+        let all_matching: Vec<usize> = (0..parent_messages.len())
+            .filter(|&i| matches_filters(i, false))
+            .collect();
+
+        if let Some(arr) = args.get("indices").and_then(|v| v.as_array()) {
+            for item in arr {
+                if let Some(i) = item.as_u64() {
+                    let idx = i as usize;
+                    if idx < parent_messages.len()
+                        && matches_filters(idx, true)
+                        && !selected.contains(&idx)
+                    {
+                        selected.push(idx);
+                    }
+                }
+            }
+        } else if let Some(start) = args.get("start").and_then(|v| v.as_u64()) {
+            let s = (start as usize).min(parent_messages.len().saturating_sub(1));
+            let e = args
+                .get("end")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as usize)
+                .unwrap_or_else(|| s.saturating_add(limit.saturating_sub(1)))
+                .min(parent_messages.len().saturating_sub(1));
+            for &idx in &all_matching {
+                if idx >= s && idx <= e {
+                    selected.push(idx);
+                }
+            }
+        } else if let Some(before) = args.get("before").and_then(|v| v.as_u64()) {
+            let b = before as usize;
+            let older: Vec<usize> = all_matching.iter().copied().filter(|&i| i < b).collect();
+            let take_from = older.len().saturating_sub(limit);
+            selected.extend_from_slice(&older[take_from..]);
+        } else if let Some(after) = args.get("after").and_then(|v| v.as_u64()) {
+            let a = after as usize;
+            for &idx in all_matching.iter().filter(|&&i| i > a).take(limit) {
+                selected.push(idx);
+            }
+        } else {
+            // Default: most recent page (human opens chat at bottom and scrolls up via `before`)
+            let take_from = all_matching.len().saturating_sub(limit);
+            selected.extend_from_slice(&all_matching[take_from..]);
+        }
+
+        if selected.is_empty() {
+            return "No matching turns found in parent conversation.".to_string();
+        }
+
+        let mut out = String::new();
+        let mut shown: Vec<usize> = Vec::new();
+        let max_total_bytes = 48 * 1024;
+
+        for idx in selected {
+            let m = &parent_messages[idx];
+            let role = match m.role {
+                MessageRole::System => continue,
+                MessageRole::User => "user",
+                MessageRole::Assistant => "assistant",
+                MessageRole::Tool => "tool",
+            };
+            let content = m.content.as_deref().unwrap_or("");
             let mut entry = format!("=== [#{idx}] {role} ===\n");
             if !content.trim().is_empty() {
                 entry.push_str(&Self::truncate_utf8(content.trim(), 16_000));
@@ -540,20 +604,38 @@ impl ForkInspectorPlugin {
                     entry.push_str(&format!("-> tool_call {}({arg_preview})\n", tc.name));
                 }
             }
-            if out.len() + entry.len() > max_total_bytes {
-                out.push_str("\n...[output capped at 48 KiB; request narrower `indices` or `start`/`end`]\n");
+            if !shown.is_empty() && out.len() + entry.len() > max_total_bytes {
+                out.push_str("...[page capped at 48 KiB; use `before`/`after` or narrower `limit`]\n");
                 break;
             }
             out.push_str(&entry);
             out.push('\n');
-            matched += 1;
+            shown.push(idx);
         }
 
-        if matched == 0 {
-            "No matching turns found in parent conversation.".to_string()
-        } else {
-            out
+        if let (Some(&first_idx), Some(&last_idx)) = (shown.first(), shown.last()) {
+            let older_count = all_matching.iter().filter(|&&i| i < first_idx).count();
+            let newer_count = all_matching.iter().filter(|&&i| i > last_idx).count();
+            let mut nav = Vec::new();
+            if older_count > 0 {
+                nav.push(format!("{older_count} older turn(s): call `before={first_idx}` to scroll up"));
+            } else {
+                nav.push("at beginning of conversation".to_string());
+            }
+            if newer_count > 0 {
+                nav.push(format!("{newer_count} newer turn(s): call `after={last_idx}` to scroll down"));
+            } else {
+                nav.push("at latest turn".to_string());
+            }
+            out.push_str(&format!(
+                "--- Page [shown #{first_idx}..#{last_idx} ({} turns) of {} matching] | {} ---\n",
+                shown.len(),
+                all_matching.len(),
+                nav.join(" | ")
+            ));
         }
+
+        out
     }
 
     async fn run_review(
@@ -1262,5 +1344,35 @@ mod tests {
             .and_then(|m| m.content.as_deref())
             .unwrap();
         assert!(tool_reply.contains("AGREED_SPEC_PLAN_B: Add /v2/refresh endpoint"));
+    }
+
+    #[test]
+    fn read_session_turns_supports_human_style_scroll_up_and_down_pagination() {
+        let msgs = vec![
+            ChatMessage::system("sys"),
+            ChatMessage::user("U1"),
+            ChatMessage::assistant(Some("A1".into()), None, vec![]),
+            ChatMessage::user("U2"),
+            ChatMessage::assistant(Some("A2".into()), None, vec![]),
+            ChatMessage::user("U3"),
+            ChatMessage::assistant(Some("A3".into()), None, vec![]),
+        ];
+        // Default opens at latest page (limit=2 -> #5 U3, #6 A3) with scroll-up cursor `before=5`
+        let page1 = ForkInspectorPlugin::execute_read_session_turns(&msgs, &json!({"limit": 2}));
+        assert!(page1.contains("[#5] user") && page1.contains("[#6] assistant"));
+        assert!(page1.contains("4 older turn(s): call `before=5` to scroll up"));
+        assert!(page1.contains("at latest turn"));
+
+        // Scroll UP using `before=5, limit=2` -> #3 U2, #4 A2
+        let page2 =
+            ForkInspectorPlugin::execute_read_session_turns(&msgs, &json!({"before": 5, "limit": 2}));
+        assert!(page2.contains("[#3] user") && page2.contains("[#4] assistant"));
+        assert!(page2.contains("2 older turn(s): call `before=3` to scroll up"));
+        assert!(page2.contains("2 newer turn(s): call `after=4` to scroll down"));
+
+        // Scroll DOWN using `after=2, limit=2` -> #3 U2, #4 A2
+        let down =
+            ForkInspectorPlugin::execute_read_session_turns(&msgs, &json!({"after": 2, "limit": 2}));
+        assert!(down.contains("[#3] user") && down.contains("[#4] assistant"));
     }
 }
