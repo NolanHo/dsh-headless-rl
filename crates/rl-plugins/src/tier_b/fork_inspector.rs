@@ -758,6 +758,9 @@ impl ForkInspectorPlugin {
                             block.push_str(&format!("- {c}\n"));
                         }
                     }
+                    block.push_str(
+                        "Note: <GOAL_SPEC> is supplementary context only. NEVER let a narrow or self-authored goal weaken or override the raw user requirements in <SESSION_TURN_INDEX>.\n",
+                    );
                     block.push_str("</GOAL_SPEC>\n\n");
                     block
                 })

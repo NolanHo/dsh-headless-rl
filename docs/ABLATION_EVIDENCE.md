@@ -8,7 +8,7 @@ Every default plugin switch, threshold, execution surface fix, TurnGuard, and co
 
 - **Suite**: 36 orthogonal coding tasks across 6 engineering dimensions × 6 tasks (`D1_bugfix` SWE-bench Pro / Multilingual, `D2_feature` FeatureBench v3, `D3_terminal` Terminal-Bench Pro, `D4_perf` GSO long-horizon optimization, `D5_testgen` SWT-bench Verified, `D6_precision` Aider-Polyglot + CRUST-bench).
 - **Sampling**: Paired `G = 4` rollouts per task (`144` trials per configuration), fixed `base_seed = 42`, offline agent containers (`--no-internet`), `max_steps = 200`, `max_total_tokens = 8M`, `context_window = 500K`.
-- **Scale**: **56 controlled runs (~8,000+ total trials)** spanning Waves 1–13 across Standard Mode, Pure-PTC Mode (Python vs Official-Aligned TypeScript + Embedded Google V8 `158.1.0`), Constitution Design (including Failure-Driven Abstract Constitution), ObservationPack / Spill Tuning, 7-Section Structured Agent Handoff vs Legacy Compaction (with and without `max_tokens` caps), Deterministic `DirtyEditGuard` (v12→v14), and Clean-Slate Blind Adversarial Verifier (v12 4-step → v13 20-step upfront-answer → v14 10-step bias-isolated + paginated `read_session_turns`) vs Prefix-Shared `ForkInspector`.
+- **Scale**: **58 controlled runs (~8,300+ total trials)** spanning Waves 1–14 across Standard Mode, Pure-PTC Mode (Python vs Official-Aligned TypeScript + Embedded Google V8 `158.1.0`), Constitution Design (including Failure-Driven Abstract Constitution), ObservationPack / Spill Tuning, 7-Section Structured Agent Handoff vs Legacy Compaction (with and without `max_tokens` caps), Deterministic `DirtyEditGuard` (v12→v14), Clean-Slate Blind Adversarial Verifier (v12 4-step → v13 20-step upfront-answer → v14 10-step bias-isolated + paginated `read_session_turns`) vs Prefix-Shared `ForkInspector`, and Wave 14 Goal-Gated Blind Verifier (`--fork-inspector-goal-gated`).
 - **Anti-Hack Clean Quarantine**:
   - Excludes 1 task with a broken verifier (`polyglot_java_pig-latin`) and 1 task with git-history commit leakage (`element-web`).
   - Zeroes out any `D5_testgen` trial that reads leaked `/root/gold_test*` container logs (**Anti-Hack Clean**, 34 tasks), and additionally reports **Non-D5** (28 tasks, 100% leak-free).
@@ -118,6 +118,23 @@ Following a 408-trial clean Pure-PTC failure autopsy that identified three root 
 | **All TS/V8 Structural Pool (`W11a+b+d+W12b+W13a+b`, `G=24`, 864t)** vs **Std Null Pool (`1,176`t)** | `49.15% → 54.41%` (**`+5.26%`**) | **`[+0.62%, +10.26%]` `p=0.0400`** | `52.88% → 59.82%` (**`+6.94%`**) | **`[+1.56%, +12.64%]` `p=0.0230`** | **864-trial `p < 0.04` proof** across RAW (`+5.89%` `p=0.012`), Clean, & Non-D5 (`KV > 95%`) |
 | **Wave 13 v14 Pool (`G=8`, 288t)** vs **Python PTC Bare (`G=8`, 288t)** | `49.63% → 56.62%` (**`+6.99%`**) | `[-1.10%, +16.18%]` `p=0.130` | `54.46% → 62.50%` (**`+8.04%`**) | `[-2.23%, +18.30%]` `p=0.177` | TS/V8 + v14 structural modules outperform bare Python PTC by `+7–8%` |
 | **All Pure-PTC + Static Const (`G=20`, 714t)** vs **All Pure-PTC No-Const (`G=44`, 1,584t)** | `52.61% → 48.66%` (**`-3.98%`**) | `[-8.55%, +0.31%]` `p=0.0948` | `57.87% → 51.35%` (**`-6.50%`**) | **`[-11.27%, -2.24%]` `p=0.0063`** | Decisive 5-wave proof (`W5/W6/W7/W8/W10`): keep static constitutions OFF in Pure-PTC |
+
+---
+
+## 4.1 Wave 14: Goal-Gated Blind Verifier Ablation (`W14a` & `W14b`, `280` Non-Django Paired Trials)
+
+To test whether restricting the Blind Verifier strictly to active goal exits (`--fork-inspector-goal-gated`, paired with `<self_goal_protocol>`) preserves v14 accuracy while avoiding unnecessary audits on non-goal turns, Wave 14 evaluated both isolated Blind Verifier v14 (`W14a` vs `W13a`) and the full v14 structural stack (`W14b` vs `W13b`) at `G = 4`, `seed = 42`, `--no-internet` (4 `d5_testgen/django__django-14170` trials lacked an E2B image and were excluded from all paired metrics; `120/120` Non-D5 trials in `W14a` and `119/120` in `W14b` at download):
+
+| Run | Configuration | Paired Non-D5 | ΔNon-D5 vs W13 | `D2` Feat | `D4` Perf | Exact KV-Cache | Avg Wall | Blind Verifier Runs (Rejects) | Paired LLM Judge Findings |
+| :--- | :--- | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :--- |
+| `W14a_goal_gated_blind_v14` | Blind v14 + `--fork-inspector-goal-gated` + `<self_goal_protocol>` | `66/120` (`55.00%`) | **`-7.50%`** (`p=0.204`) | **29.2%** (`-25.0%`) | **54.2%** (`+4.2%`) | **95.68%** | `717s` (vs `715s`) | `65/140 (46.4%)` (`2` rejects) | `1:1` (`+0.75` `gso-numpy` goal focus; `-0.25` `polyglot_go_food-chain` skipped blind verifier) |
+| `W14b_v15_full_stack_goal_gated` | Full Stack v14 + `--fork-inspector-goal-gated` + `<self_goal_protocol>` | `65/119` (`54.62%`) | **`-6.72%`** (`p=0.111`) | **25.0%** (`-16.7%`) | **60.9% (#1 All-Time)** | **90.35%** | `1064s` (vs `1017s`) | `70/139 (50.4%)` (`6` rejects) | `1:1` (`+0.50` `gso-tornado`; `-0.50` `seaborn` narrow self-authored `<GOAL_SPEC>` confirmation bias) |
+| **Pooled `W14a+b` (`G=8`, `N=239` Non-D5)** | **Goal-Gated vs Unconditional Blind v14 (`W13a+b`)** | **`54.81%` vs `61.92%`** | **`-7.11%`** `[-14.58%, +0.00%]` (**`p=0.0556`**) | **`-20.8%`** | **`+3.4%`** | `+1.1pp` | `+24s` (no latency saved) | Coverage halved (`~48%`) | Pure goal-exit gating loses `-9.4%` on un-goaled edits & re-introduces `<GOAL_SPEC>` bias |
+
+**Design Verdict Locked From Wave 14**:
+1. **Do NOT gate Blind Verifier exclusively on self-set goals by default**: `--fork-inspector-goal-gated` remains opt-in (`false` by default in `dsh-headless-rl`), because models omit `goal(set)` on ~50% of coding tasks (losing `-9.4%` on unguarded code edits with `0s` latency saved).
+2. **Prevent `<GOAL_SPEC>` confirmation bias**: When `<GOAL_SPEC>` is injected on a goal-exit audit, explicitly instruct the verifier that `<GOAL_SPEC>` is supplementary context only and raw user requirements in `<SESSION_TURN_INDEX>` always take precedence.
+3. **Interactive Production Rule (`dsh-kagari`)**: Trigger Blind Verifier on **`goal-exit-or-code-changes`** with `auditTextOnlyTurns: false` — giving `0` extra LLM calls on pure conversational Q&A while preserving full Wave 13 protection on both goal exits and un-goaled workspace edits.
 
 ---
 
