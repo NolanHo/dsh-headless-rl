@@ -79,8 +79,8 @@ pub struct HandoffConfig {
     pub trigger_ratio: f64,
     /// Minimum number of trailing messages kept verbatim (default: `10`).
     pub keep_recent_messages: usize,
-    /// Max output tokens for the handoff brief LLM request (default: `32_768` so thinking models never exhaust budget in `reasoning_content` and fall back to deterministic truncation).
-    pub summary_max_tokens: u32,
+    /// Optional hard output token cap for the handoff brief LLM request (`None` by default = no artificial truncation; lets the serving endpoint / thinking model use its full output limit).
+    pub summary_max_tokens: Option<u32>,
     /// Consecutive handoff generation failures before deterministic fallback (default: `2`).
     pub max_pressure_failures: u32,
     /// Prompt framing mode (`structured`, `no-dead-ends`, or `legacy-compact`).
@@ -103,7 +103,7 @@ impl Default for HandoffConfig {
             trigger_tokens: Some(600_000),
             trigger_ratio: 0.80,
             keep_recent_messages: 10,
-            summary_max_tokens: 32_768,
+            summary_max_tokens: None,
             max_pressure_failures: 2,
             mode: HandoffMode::Structured,
             adaptive_budget_ratio: None,
@@ -635,7 +635,7 @@ impl PreStepHook for HandoffPlugin {
             tools: Vec::new(),
             temperature: Some(0.0),
             top_p: None,
-            max_tokens: Some(self.config.summary_max_tokens),
+            max_tokens: self.config.summary_max_tokens,
             seed: None,
             reasoning_effort: None,
             stream: false,
@@ -773,7 +773,7 @@ mod tests {
         let cfg = HandoffConfig::default();
         assert_eq!(cfg.trigger_tokens, Some(600_000));
         assert_eq!(cfg.mode, HandoffMode::Structured);
-        assert_eq!(cfg.summary_max_tokens, 32_768);
+        assert_eq!(cfg.summary_max_tokens, None);
     }
 
     #[test]

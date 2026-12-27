@@ -632,7 +632,7 @@ impl EvidenceReducerPlugin {
             tools: Vec::new(),
             temperature: Some(0.0),
             top_p: None,
-            max_tokens: Some(2048),
+            max_tokens: None,
             seed: None,
             reasoning_effort: None,
             stream: false,

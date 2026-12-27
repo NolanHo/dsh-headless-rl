@@ -88,8 +88,8 @@ pub struct ForkInspectorConfig {
     pub min_steps: u32,
     /// Maximum LLM steps granted to one forked inspector review (default: `4`, i.e., at most 3 read-only checks + verdict).
     pub max_inspector_steps: u32,
-    /// Maximum output tokens per inspector LLM call (default: `32768` so thinking models never exhaust budget in `reasoning_content` with empty `content`).
-    pub max_inspector_tokens: u32,
+    /// Optional hard output token cap per inspector LLM call (`None` by default = no artificial truncation; lets the serving endpoint / thinking model use its full output limit).
+    pub max_inspector_tokens: Option<u32>,
     /// Sampling temperature for the forked inspector call (default: `0.0`).
     pub temperature: f32,
     /// Optional model override for heterogeneous critic reviews (`None` = prefix-shared same model).
@@ -105,7 +105,7 @@ impl Default for ForkInspectorConfig {
             max_reviews: 2,
             min_steps: 2,
             max_inspector_steps: 4,
-            max_inspector_tokens: 32_768,
+            max_inspector_tokens: None,
             temperature: 0.0,
             inspector_model: None,
             timeout_ms: 180_000,
@@ -396,7 +396,7 @@ impl ForkInspectorPlugin {
                 tools: tool_defs.clone(),
                 temperature: Some(self.config.temperature),
                 top_p: None,
-                max_tokens: Some(self.config.max_inspector_tokens.max(512)),
+                max_tokens: self.config.max_inspector_tokens,
                 seed: None,
                 reasoning_effort: None,
                 stream: false,
@@ -476,7 +476,7 @@ impl ForkInspectorPlugin {
                     tools: Vec::new(),
                     temperature: Some(self.config.temperature),
                     top_p: None,
-                    max_tokens: Some(self.config.max_inspector_tokens.max(512)),
+                    max_tokens: self.config.max_inspector_tokens,
                     seed: None,
                     reasoning_effort: None,
                     stream: false,

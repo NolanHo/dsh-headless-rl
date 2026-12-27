@@ -293,9 +293,9 @@ enum Commands {
         #[arg(long)]
         top_p: Option<f32>,
 
-        /// Max output tokens per step.
-        #[arg(long, default_value_t = 8192)]
-        max_tokens: u32,
+        /// Optional max output tokens per step (omitted by default so the endpoint uses its full output limit without artificial truncation).
+        #[arg(long)]
+        max_tokens: Option<u32>,
 
         /// Optional RNG seed.
         #[arg(long)]
@@ -359,9 +359,9 @@ enum Commands {
         #[arg(long, default_value_t = 0.7)]
         temperature: f32,
 
-        /// Max output tokens per step.
-        #[arg(long, default_value_t = 8192)]
-        max_tokens: u32,
+        /// Optional max output tokens per step (omitted by default so the endpoint uses its full output limit without artificial truncation).
+        #[arg(long)]
+        max_tokens: Option<u32>,
 
         /// Maximum assistant steps per rollout.
         #[arg(long, default_value_t = 64)]
@@ -405,9 +405,9 @@ enum Commands {
         #[arg(long, default_value_t = 0.7)]
         temperature: f32,
 
-        /// Max output tokens per step.
-        #[arg(long, default_value_t = 8192)]
-        max_tokens: u32,
+        /// Optional max output tokens per step (omitted by default so the endpoint uses its full output limit without artificial truncation).
+        #[arg(long)]
+        max_tokens: Option<u32>,
 
         /// Maximum assistant steps per branch.
         #[arg(long, default_value_t = 64)]
@@ -1160,7 +1160,7 @@ async fn handle_rpc_request(
                         .unwrap_or_else(|| DEFAULT_SYSTEM_PROMPT.to_string()),
                     temperature: params.temperature.or(Some(0.0)),
                     top_p: params.top_p,
-                    max_tokens: params.max_tokens.or(Some(8192)),
+                    max_tokens: params.max_tokens,
                     seed: params.seed,
                     reasoning_effort: params
                         .reasoning_effort
@@ -1510,7 +1510,7 @@ async fn main() -> Result<()> {
                 system_prompt: system_prompt.unwrap_or_else(|| DEFAULT_SYSTEM_PROMPT.to_string()),
                 temperature: Some(temperature),
                 top_p,
-                max_tokens: Some(max_tokens),
+                max_tokens,
                 seed,
                 reasoning_effort: endpoint.reasoning_effort,
                 stream: !endpoint.no_stream,
@@ -1706,7 +1706,7 @@ async fn main() -> Result<()> {
                             .unwrap_or_else(|| DEFAULT_SYSTEM_PROMPT.to_string()),
                         temperature: Some(temperature),
                         top_p: None,
-                        max_tokens: Some(max_tokens),
+                        max_tokens,
                         seed: item.seed,
                         reasoning_effort: item
                             .reasoning_effort
@@ -1880,7 +1880,7 @@ async fn main() -> Result<()> {
                         system_prompt: DEFAULT_SYSTEM_PROMPT.to_string(),
                         temperature: Some(temperature),
                         top_p: None,
-                        max_tokens: Some(max_tokens),
+                        max_tokens,
                         seed: None,
                         reasoning_effort: ep.reasoning_effort.clone(),
                         stream: !ep.no_stream,

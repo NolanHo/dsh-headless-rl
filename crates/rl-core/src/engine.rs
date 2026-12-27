@@ -207,7 +207,7 @@ impl Default for RolloutConfig {
             system_prompt: "You are an expert autonomous software engineering agent. Use the provided tools carefully, verify your changes, and give a concise final answer.".to_string(),
             temperature: Some(0.0),
             top_p: None,
-            max_tokens: Some(8192),
+            max_tokens: None,
             seed: None,
             reasoning_effort: None,
             stream: true,
