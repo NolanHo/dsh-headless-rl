@@ -22,9 +22,10 @@ use rl_core::{
     PreToolDecision, PreToolHook, RegistryHandle, ToolContext, TurnGuard, TurnGuardDecision,
 };
 use rl_llm::CompletionRequest;
-use rl_protocol::{ChatMessage, MessageRole, ToolCall};
+use rl_protocol::{ChatMessage, MessageRole, ToolCall, ToolDefinition};
 use rl_sandbox::ExecRequest;
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
 const MUTATING_TOOLS: &[&str] = &[
     "write",
@@ -86,17 +87,15 @@ pub struct ForkInspectorConfig {
     pub max_reviews: u32,
     /// Skip inspection on very short tasks (`ctx.step < min_steps`) to avoid hurting short tasks (default: `4`).
     pub min_steps: u32,
-    /// Maximum LLM steps granted to one inspector review (default: `15` read-only tool rounds before mandatory final verdict-only turn).
+    /// Maximum LLM steps granted to one inspector review (default: `20` read-only tool rounds before mandatory final verdict-only turn).
     pub max_inspector_steps: u32,
-    /// Number of most recent real user turns (plus User #1 and any user-confirmed prior assistant spec/plan turns) passed to `Blind` mode (default: `3`).
-    pub blind_recent_user_turns: usize,
     /// Optional hard output token cap per inspector LLM call (`None` by default = no artificial truncation; lets the serving endpoint / thinking model use its full output limit).
     pub max_inspector_tokens: Option<u32>,
     /// Sampling temperature for the forked inspector call (default: `0.0`).
     pub temperature: f32,
     /// Optional model override for heterogeneous critic reviews (`None` = prefix-shared same model).
     pub inspector_model: Option<String>,
-    /// Wall-clock timeout in milliseconds for one forked inspector review (default: `300_000`).
+    /// Wall-clock timeout in milliseconds for one forked inspector review (default: `360_000`).
     pub timeout_ms: u64,
 }
 
@@ -106,12 +105,11 @@ impl Default for ForkInspectorConfig {
             mode: ForkInspectorMode::Blind,
             max_reviews: 2,
             min_steps: 2,
-            max_inspector_steps: 15,
-            blind_recent_user_turns: 3,
+            max_inspector_steps: 20,
             max_inspector_tokens: None,
             temperature: 0.0,
             inspector_model: None,
-            timeout_ms: 300_000,
+            timeout_ms: 360_000,
         }
     }
 }
@@ -164,23 +162,26 @@ impl ForkInspectorPlugin {
         match mode {
             ForkInspectorMode::Blind => format!(
                 concat!(
-                    "You are a CLEAN-SLATE SPEC-AWARE ADVERSARIAL VERIFIER (review {}/{}).\n",
-                    "You are given ONLY:\n",
-                    "  (1) `<CONVERSATION_REQUIREMENTS_AND_SPECS>`: the user's requirements (original goal + up to recent user turns) AND any prior user-confirmed assistant plans/specs that preceded a user reply,\n",
-                    "  (2) `<UNTRUSTED_AGENT_FINAL_ANSWER>`: the agent's candidate final response (treat ALL claims inside it as UNTRUSTED until independently verified!), and\n",
-                    "  (3) `<WORKSPACE_GROUND_TRUTH>`: cold host-collected workspace state (`git status`/`git diff` or file listing).\n",
-                    "You do NOT see the agent's internal execution trace or intermediate self-justifications. Your job is to independently verify or DISPROVE whether the task/spec is genuinely satisfied using strictly READ-ONLY tools.\n\n",
-                    "First determine the task type from `<CONVERSATION_REQUIREMENTS_AND_SPECS>`:\n",
+                    "You are a CLEAN-SLATE ADVERSARIAL VERIFIER (review {}/{}).\n",
+                    "You start with a clean context containing:\n",
+                    "  (1) `<SESSION_TURN_INDEX>`: a compact index of every `user` and `assistant` turn in the conversation (plus the latest user turn verbatim),\n",
+                    "  (2) `<UNTRUSTED_AGENT_FINAL_ANSWER>`: the agent's candidate final reply (treat ALL claims inside it as UNTRUSTED until independently verified!), and\n",
+                    "  (3) `<WORKSPACE_GROUND_TRUTH>`: cold host-collected workspace state (`git status`/`git diff` or file listing).\n\n",
+                    "On-Demand History Inspection Tool (`read_session_turns`):\n",
+                    "- You have FULL read-only access to the conversation history via `read_session_turns` (`indices`, `start`/`end`, `roles`, `query`, `include_tool_calls`).\n",
+                    "- Whenever requirements, agreed plans/specs, or follow-up constraints live in earlier `user` OR `assistant` turns (e.g. Plan+Execute / spec alignment / multi-turn refinements), call `read_session_turns` to read whichever turns you need!\n",
+                    "- Do NOT waste context reading irrelevant tool-call noise unless you specifically want to verify what command ran.\n\n",
+                    "Audit Protocol (determine task type from the user's turns & any agreed spec):\n",
                     "- **TYPE A — Code / Engineering / File-Deliverable / Command Task** (creating/editing code, configs, artifacts, fixes, optimizations):\n",
-                    "  1. REQUIREMENTS & AGREED SPEC: Verify EVERY requirement across user turns AND any agreed plan/spec in `<PRIOR_ASSISTANT_SPEC_OR_CONTEXT>` (or referenced spec files on disk). Confirm every requested deliverable file path/format exists on disk right now with valid contents.\n",
+                    "  1. REQUIREMENTS & AGREED SPEC: Verify EVERY requirement across user turns AND any agreed plan/spec in earlier assistant turns (or spec files on disk). Confirm every requested deliverable file path/format exists on disk right now with valid contents.\n",
                     "  2. REAL BUILD, IMPORT & TEST SUITE: {}\n",
                     "     Verify modified code actually compiles/rebuilds/imports cleanly and passes the project's REAL automated test suite (not just a toy snippet), including existing callers and regression tests.\n",
                     "  3. ADVERSARIAL EDGE-CASE & INVARIANT PROBE: Run concrete read-only checks (inline via `python3 -c` / `node -e` / `run_code`, or in `/tmp`, NEVER modifying workspace files) targeting boundary inputs, error/warning paths, schema/precision, or performance/correctness equivalence.\n",
                     "  4. HYGIENE & HONESTY: Check for weakened/skipped tests, stray temporary scripts inside the repo, or contradictions between `<UNTRUSTED_AGENT_FINAL_ANSWER>` and actual code/test results.\n",
                     "- **TYPE B — Pure Text Q&A / Analysis / Code-Reading / Advisory Task** (no workspace edits or file deliverables requested):\n",
                     "  1. Do NOT require a `git diff` or file edits when the user only asked a question, explanation, review, or design analysis.\n",
-                    "  2. Audit `<UNTRUSTED_AGENT_FINAL_ANSWER>` against EVERY question/constraint in `<CONVERSATION_REQUIREMENTS_AND_SPECS>`.\n",
-                    "  3. If the answer cites codebase facts, files, symbols, line numbers, logs, commands, or root causes, independently verify key claims with read-only tools (`read`/`grep`/`bash` read-only) to catch hallucinations, misread code, wrong line/symbol references, or unanswered sub-questions.\n\n",
+                    "  2. Audit `<UNTRUSTED_AGENT_FINAL_ANSWER>` against EVERY question/constraint in the conversation.\n",
+                    "  3. Independently verify cited files, symbols, line numbers, behaviors, or root causes with read-only tools to catch hallucinations, misread code, or unanswered sub-questions.\n\n",
                     "VERDICT DISCIPLINE:\n",
                     "- Emit `VERDICT: REJECT` for ANY concrete gap, missing deliverable, violated agreed spec, compile/import error, failing real test, missed edge case, factual error/hallucination in a Q&A reply, or unanswered user requirement.\n",
                     "- Emit `VERDICT: PASS` ONLY after directly verifying every material requirement. Do NOT reject for cosmetic style preferences.\n\n",
@@ -315,18 +316,6 @@ impl ForkInspectorPlugin {
         }
     }
 
-    fn is_internal_harness_user_msg(text: &str) -> bool {
-        let t = text.trim_start();
-        t.starts_with("[Agent Handoff Brief")
-            || t.starts_with("[Context Compaction Summary]")
-            || t.starts_with("[dirty_edit_guard")
-            || t.starts_with("[fork_inspector")
-            || t.starts_with("[GOAL")
-            || t.starts_with("[THRASH")
-            || t.starts_with("[VERIFY_EDITS")
-            || t.starts_with("[EXIT_GUARD")
-    }
-
     fn truncate_utf8(text: &str, max_bytes: usize) -> String {
         if text.len() <= max_bytes {
             return text.to_string();
@@ -338,101 +327,233 @@ impl ForkInspectorPlugin {
         format!("{}\n...[truncated]", &text[..end])
     }
 
-    /// Build spec-aware requirements context for `Blind` mode:
-    /// - Keeps User #1 (original goal) plus the most recent `recent_user_turns` real user turns
-    ///   (filtering out internal harness nudges),
-    /// - Keeps user-confirmed prior assistant spec/plan replies that appeared immediately before
-    ///   a subsequent real user turn (so Plan+Execute / spec alignment works cleanly without
-    ///   leaking post-final-user execution chatter or self-justifications),
-    /// - Falls back to `[Agent Handoff Brief` if earlier user turns were rolled over.
-    fn build_blind_requirements_context(
-        parent_messages: &[ChatMessage],
-        recent_user_turns: usize,
-    ) -> String {
-        let mut real_user_indices: Vec<usize> = Vec::new();
-        let mut latest_handoff_idx: Option<usize> = None;
+    fn read_session_turns_tool_def() -> ToolDefinition {
+        ToolDefinition {
+            name: "read_session_turns".to_string(),
+            description: "Read-only inspection of parent conversation history (`user`, `assistant`, or `tool` messages) by message index, range, role filter, or keyword query. Use this to inspect any earlier user prompt, assistant plan/spec, or tool output on demand.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "indices": {
+                        "type": "array",
+                        "items": { "type": "integer", "minimum": 0 },
+                        "description": "Exact 0-based message indices from <SESSION_TURN_INDEX> to read in full."
+                    },
+                    "start": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Inclusive start message index (used with `end` for a slice)."
+                    },
+                    "end": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Inclusive end message index (default: start + 5)."
+                    },
+                    "roles": {
+                        "type": "array",
+                        "items": { "type": "string", "enum": ["user", "assistant", "tool"] },
+                        "description": "Optional role filter (default: [\"user\", \"assistant\"])."
+                    },
+                    "query": {
+                        "type": "string",
+                        "description": "Optional case-insensitive substring search across conversation turns."
+                    },
+                    "include_tool_calls": {
+                        "type": "boolean",
+                        "description": "Whether to include tool-call names/argument previews on assistant turns (default: false)."
+                    }
+                }
+            }),
+        }
+    }
+
+    /// Build a compact, bias-free Table of Contents of all `user` and `assistant` turns in
+    /// `parent_messages`, plus the latest real user message verbatim so single-turn tasks need
+    /// zero extra lookup while multi-turn / Plan+Execute tasks expose every turn via `read_session_turns`.
+    fn build_session_turn_index(parent_messages: &[ChatMessage]) -> String {
+        let mut lines = Vec::new();
+        let mut last_user_idx: Option<usize> = None;
+        let mut tool_msg_count = 0usize;
 
         for (idx, m) in parent_messages.iter().enumerate() {
-            if m.role != MessageRole::User {
-                continue;
-            }
-            let content = m.content.as_deref().unwrap_or("").trim();
-            if content.is_empty() {
-                continue;
-            }
-            if content.starts_with("[Agent Handoff Brief")
-                || content.starts_with("[Context Compaction Summary]")
-            {
-                latest_handoff_idx = Some(idx);
-                continue;
-            }
-            if !Self::is_internal_harness_user_msg(content) {
-                real_user_indices.push(idx);
-            }
-        }
-
-        let mut sections: Vec<String> = Vec::new();
-
-        // If a handoff brief rolled over earlier conversation history, include its contract/spec.
-        if let Some(h_idx) = latest_handoff_idx
-            && let Some(h_text) = parent_messages[h_idx].content.as_deref()
-        {
-            sections.push(format!(
-                "<HANDOFF_CONTRACT_CONTEXT>\n{}\n</HANDOFF_CONTRACT_CONTEXT>",
-                Self::truncate_utf8(h_text.trim(), 12_000)
-            ));
-        }
-
-        if real_user_indices.is_empty() {
-            if sections.is_empty() {
-                return "(original task unavailable)".to_string();
-            }
-            return sections.join("\n\n");
-        }
-
-        let keep = recent_user_turns.max(1);
-        let tail_start = real_user_indices.len().saturating_sub(keep);
-        let mut selected: Vec<(usize, usize)> = Vec::new(); // (turn_num_1based, msg_idx)
-        if tail_start > 0 {
-            selected.push((1, real_user_indices[0]));
-        }
-        for (offset, &msg_idx) in real_user_indices[tail_start..].iter().enumerate() {
-            selected.push((tail_start + offset + 1, msg_idx));
-        }
-
-        for i in 0..selected.len() {
-            let (turn_num, u_idx) = selected[i];
-            // If there was a previous real user turn before this one, include the final
-            // assistant text reply that preceded THIS user turn (e.g. an agreed plan/spec
-            // that the user just approved or replied to).
-            if turn_num > 1 {
-                let prev_user_idx = real_user_indices[turn_num - 2];
-                if let Some(spec_reply) = parent_messages[prev_user_idx + 1..u_idx]
-                    .iter()
-                    .rev()
-                    .find(|m| {
-                        m.role == MessageRole::Assistant
-                            && m.tool_calls.is_empty()
-                            && m.content
-                                .as_deref()
-                                .is_some_and(|c| !c.trim().is_empty())
-                    })
-                    .and_then(|m| m.content.as_deref())
-                {
-                    sections.push(format!(
-                        "<PRIOR_ASSISTANT_SPEC_OR_CONTEXT before_user_turn=\"{turn_num}\">\n{}\n</PRIOR_ASSISTANT_SPEC_OR_CONTEXT>",
-                        Self::truncate_utf8(spec_reply.trim(), 12_000)
+            match m.role {
+                MessageRole::System => continue,
+                MessageRole::Tool => {
+                    tool_msg_count += 1;
+                    continue;
+                }
+                MessageRole::User | MessageRole::Assistant => {
+                    let role = if m.role == MessageRole::User {
+                        "user"
+                    } else {
+                        "assistant"
+                    };
+                    let content = m.content.as_deref().unwrap_or("").trim();
+                    let preview_raw = content.replace('\n', " ");
+                    let preview: String = preview_raw.chars().take(140).collect();
+                    let tc_note = if !m.tool_calls.is_empty() {
+                        format!(", {} tool_call(s)", m.tool_calls.len())
+                    } else {
+                        String::new()
+                    };
+                    if m.role == MessageRole::User
+                        && !content.is_empty()
+                        && !content.starts_with("[dirty_edit_guard")
+                        && !content.starts_with("[fork_inspector")
+                    {
+                        last_user_idx = Some(idx);
+                    }
+                    // Skip pure tool-call-only assistant turns with empty prose to keep index crisp
+                    if m.role == MessageRole::Assistant && content.is_empty() && !m.tool_calls.is_empty() {
+                        continue;
+                    }
+                    lines.push(format!(
+                        "- [#{idx}] {role} ({} chars{tc_note}): {preview}",
+                        content.len()
                     ));
                 }
             }
-            let u_text = parent_messages[u_idx].content.as_deref().unwrap_or("").trim();
-            sections.push(format!(
-                "<USER_TURN index=\"{turn_num}\">\n{}\n</USER_TURN>",
-                Self::truncate_utf8(u_text, 16_000)
+        }
+
+        let mut out = format!(
+            "Total messages: {} (including {tool_msg_count} tool results; call `read_session_turns` to inspect any index or search with `query`)\n",
+            parent_messages.len()
+        );
+        if lines.len() > 60 {
+            for l in &lines[..20] {
+                out.push_str(l);
+                out.push('\n');
+            }
+            out.push_str(&format!(
+                "... ({} middle turns omitted from index; use `read_session_turns` with `start`/`end` or `query`) ...\n",
+                lines.len() - 40
+            ));
+            for l in &lines[lines.len() - 20..] {
+                out.push_str(l);
+                out.push('\n');
+            }
+        } else {
+            for l in &lines {
+                out.push_str(l);
+                out.push('\n');
+            }
+        }
+
+        if let Some(u_idx) = last_user_idx
+            && let Some(u_text) = parent_messages[u_idx].content.as_deref()
+        {
+            out.push_str(&format!(
+                "\n<LATEST_USER_TURN index=\"{u_idx}\">\n{}\n</LATEST_USER_TURN>",
+                Self::truncate_utf8(u_text.trim(), 16_000)
             ));
         }
 
-        sections.join("\n\n")
+        out
+    }
+
+    fn execute_read_session_turns(parent_messages: &[ChatMessage], args: &Value) -> String {
+        let include_tool_calls = args
+            .get("include_tool_calls")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let roles_filter: Vec<String> = args
+            .get("roles")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(|s| s.to_ascii_lowercase()))
+                    .collect()
+            })
+            .unwrap_or_else(|| vec!["user".to_string(), "assistant".to_string()]);
+        let query = args
+            .get("query")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+
+        let mut target_indices: Vec<usize> = Vec::new();
+        if let Some(arr) = args.get("indices").and_then(|v| v.as_array()) {
+            for item in arr {
+                if let Some(i) = item.as_u64() {
+                    let idx = i as usize;
+                    if idx < parent_messages.len() && !target_indices.contains(&idx) {
+                        target_indices.push(idx);
+                    }
+                }
+            }
+        } else if let Some(start) = args.get("start").and_then(|v| v.as_u64()) {
+            let s = (start as usize).min(parent_messages.len().saturating_sub(1));
+            let e = args
+                .get("end")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as usize)
+                .unwrap_or_else(|| s.saturating_add(5))
+                .min(parent_messages.len().saturating_sub(1));
+            for idx in s..=e {
+                target_indices.push(idx);
+            }
+        } else {
+            for idx in 0..parent_messages.len() {
+                target_indices.push(idx);
+            }
+        }
+
+        let mut out = String::new();
+        let mut matched = 0usize;
+        let max_total_bytes = 48 * 1024;
+
+        for idx in target_indices {
+            let m = &parent_messages[idx];
+            let role = match m.role {
+                MessageRole::System => continue,
+                MessageRole::User => "user",
+                MessageRole::Assistant => "assistant",
+                MessageRole::Tool => "tool",
+            };
+            if args.get("indices").is_none() && !roles_filter.iter().any(|r| r == role) {
+                continue;
+            }
+            let content = m.content.as_deref().unwrap_or("");
+            if let Some(q) = &query {
+                let mut hay = content.to_ascii_lowercase();
+                if include_tool_calls {
+                    for tc in &m.tool_calls {
+                        hay.push(' ');
+                        hay.push_str(&tc.name.to_ascii_lowercase());
+                        hay.push(' ');
+                        hay.push_str(&tc.arguments.to_string().to_ascii_lowercase());
+                    }
+                }
+                if !hay.contains(q) {
+                    continue;
+                }
+            }
+
+            let mut entry = format!("=== [#{idx}] {role} ===\n");
+            if !content.trim().is_empty() {
+                entry.push_str(&Self::truncate_utf8(content.trim(), 16_000));
+                entry.push('\n');
+            }
+            if include_tool_calls && !m.tool_calls.is_empty() {
+                for tc in &m.tool_calls {
+                    let arg_preview = Self::truncate_utf8(&tc.arguments.to_string(), 600);
+                    entry.push_str(&format!("-> tool_call {}({arg_preview})\n", tc.name));
+                }
+            }
+            if out.len() + entry.len() > max_total_bytes {
+                out.push_str("\n...[output capped at 48 KiB; request narrower `indices` or `start`/`end`]\n");
+                break;
+            }
+            out.push_str(&entry);
+            out.push('\n');
+            matched += 1;
+        }
+
+        if matched == 0 {
+            "No matching turns found in parent conversation.".to_string()
+        } else {
+            out
+        }
     }
 
     async fn run_review(
@@ -445,19 +566,15 @@ impl ForkInspectorPlugin {
         let Some(registry) = self.registry.upgrade() else {
             return Ok((true, String::new(), 0));
         };
-        let tool_defs = registry.tool_definitions();
+        let mut tool_defs = registry.tool_definitions();
         let ptc_mode = tool_defs.len() == 1 && tool_defs[0].name == "run_code";
 
         let mut fork_messages = if self.config.mode == ForkInspectorMode::Blind {
-            // Clean-slate spec-aware adversarial verifier:
-            // - Original user goal + up to recent 3 real user turns + user-confirmed prior
-            //   assistant specs/plans (Plan+Execute parity, zero execution-trace tunnel vision)
-            // - Candidate final answer explicitly tagged UNTRUSTED (supports both code & text Q&A)
-            // - Cold host-collected workspace ground truth (`git status`/`git diff` or file listing)
-            let req_and_specs = Self::build_blind_requirements_context(
-                parent_messages,
-                self.config.blind_recent_user_turns,
-            );
+            // Expose read-only `read_session_turns` exclusively to the Blind verifier so it can
+            // inspect any user or assistant turn (plans, specs, follow-ups) on demand.
+            tool_defs.push(Self::read_session_turns_tool_def());
+
+            let turn_index = Self::build_session_turn_index(parent_messages);
             let candidate_answer = final_text
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -492,7 +609,7 @@ impl ForkInspectorPlugin {
                 }
             }
             let user_payload = format!(
-                "<CONVERSATION_REQUIREMENTS_AND_SPECS>\n{req_and_specs}\n</CONVERSATION_REQUIREMENTS_AND_SPECS>\n\n<UNTRUSTED_AGENT_FINAL_ANSWER>\n{candidate_answer}\n</UNTRUSTED_AGENT_FINAL_ANSWER>\n\n<WORKSPACE_GROUND_TRUTH cwd=\"{}\">\n{ground_truth}\n</WORKSPACE_GROUND_TRUTH>\n\nAudit whether the workspace and/or final answer genuinely satisfies EVERY requirement and agreed spec above using read-only checks. Do not modify workspace files.",
+                "<SESSION_TURN_INDEX>\n{turn_index}\n</SESSION_TURN_INDEX>\n\n<UNTRUSTED_AGENT_FINAL_ANSWER>\n{candidate_answer}\n</UNTRUSTED_AGENT_FINAL_ANSWER>\n\n<WORKSPACE_GROUND_TRUTH cwd=\"{}\">\n{ground_truth}\n</WORKSPACE_GROUND_TRUTH>\n\nAudit whether the workspace and/or final answer genuinely satisfies EVERY requirement and agreed spec. Call `read_session_turns` whenever you want to inspect any earlier user or assistant turn (e.g. plans, specs, follow-up instructions), and use read-only workspace tools to verify facts. Do not modify workspace files.",
                 ctx.cwd.display()
             );
             vec![ChatMessage::system(sys), ChatMessage::user(user_payload)]
@@ -594,9 +711,12 @@ impl ForkInspectorPlugin {
 
             for tc in &resp.tool_calls {
                 tool_calls_used = tool_calls_used.saturating_add(1);
-                let result_text = self
-                    .execute_readonly_tool(&registry, &inspector_ctx, tc)
-                    .await;
+                let result_text = if tc.name == "read_session_turns" {
+                    Self::execute_read_session_turns(parent_messages, &tc.arguments)
+                } else {
+                    self.execute_readonly_tool(&registry, &inspector_ctx, tc)
+                        .await
+                };
                 fork_messages.push(ChatMessage::tool(&tc.id, &tc.name, result_text));
             }
 
@@ -1075,18 +1195,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn blind_mode_includes_recent_users_agreed_specs_and_untrusted_final_answer_without_exec_trace() {
-        let llm = Arc::new(ScriptedLlm::new(vec![CompletionResponse {
-            content: Some("VERDICT: REJECT\nMissing evidence / gaps:\n- Plan B endpoint missing.".into()),
-            finish_reason: Some("stop".into()),
-            ..Default::default()
-        }]));
+    async fn blind_mode_exposes_turn_index_and_read_session_turns_tool_for_on_demand_spec_lookup() {
+        let llm = Arc::new(ScriptedLlm::new(vec![
+            CompletionResponse {
+                tool_calls: vec![ToolCall {
+                    id: "h1".into(),
+                    name: "read_session_turns".into(),
+                    arguments: json!({"indices": [1, 2]}),
+                }],
+                finish_reason: Some("tool_calls".into()),
+                ..Default::default()
+            },
+            CompletionResponse {
+                content: Some("VERDICT: REJECT\nMissing evidence / gaps:\n- Plan B /v2/refresh endpoint missing.".into()),
+                finish_reason: Some("stop".into()),
+                ..Default::default()
+            },
+        ]));
         let handle = RegistryHandle::new();
         let mut reg = PluginRegistry::new();
         reg.register_tool(Arc::new(DummyReadTool));
         let default_cfg = ForkInspectorConfig::default();
-        assert_eq!(default_cfg.max_inspector_steps, 15);
-        assert_eq!(default_cfg.blind_recent_user_turns, 3);
+        assert_eq!(default_cfg.max_inspector_steps, 20);
         let inspector = Arc::new(ForkInspectorPlugin::new(default_cfg, handle.clone()));
         let reg = Arc::new(reg);
         handle.bind(&reg);
@@ -1094,26 +1224,15 @@ mod tests {
         let ctx = make_ctx(llm.clone(), 4);
         let parent_msgs = vec![
             ChatMessage::system("System prompt"),
-            ChatMessage::user("User turn 1: Design auth refactor"),
+            ChatMessage::user("Design auth refactor"),
             ChatMessage::assistant(
                 Some("AGREED_SPEC_PLAN_B: Add /v2/refresh endpoint with rotating tokens.".into()),
                 None,
                 vec![],
             ),
-            ChatMessage::user("User turn 2: Approved, go with Plan B."),
+            ChatMessage::user("Approved, go with Plan B."),
             ChatMessage::assistant(
-                Some("INTERNAL_EXEC_CHATTER: Running intermediate tool step...".into()),
-                None,
-                vec![ToolCall {
-                    id: "t1".into(),
-                    name: "read".into(),
-                    arguments: json!({}),
-                }],
-            ),
-            ChatMessage::tool("t1", "read", "ok"),
-            ChatMessage::user("[dirty_edit_guard check=1/2] internal nudge"),
-            ChatMessage::assistant(
-                Some("FINAL_CANDIDATE_ANSWER: Implemented Plan B and verified.".into()),
+                Some("FINAL_CANDIDATE_ANSWER: Implemented Plan B.".into()),
                 None,
                 vec![],
             ),
@@ -1122,28 +1241,26 @@ mod tests {
             .on_turn_end(
                 &ctx,
                 &parent_msgs,
-                Some("FINAL_CANDIDATE_ANSWER: Implemented Plan B and verified."),
+                Some("FINAL_CANDIDATE_ANSWER: Implemented Plan B."),
             )
             .await
             .unwrap();
         assert!(matches!(d, TurnGuardDecision::ContinueWithMessage(ref m) if m.contains("mode=blind")));
         let reqs = llm.seen_requests.lock().unwrap();
-        assert_eq!(reqs.len(), 1);
-        assert_eq!(
-            reqs[0].messages.len(),
-            2,
-            "blind verifier must stay clean-slate (system + user payload)"
-        );
-        let user_msg = reqs[0].messages[1].content.as_deref().unwrap();
-        let (req_section, _) = user_msg
-            .split_once("</CONVERSATION_REQUIREMENTS_AND_SPECS>")
-            .expect("requirements section present");
-        assert!(req_section.contains("User turn 1: Design auth refactor"));
-        assert!(req_section.contains("AGREED_SPEC_PLAN_B"));
-        assert!(req_section.contains("User turn 2: Approved, go with Plan B."));
-        assert!(!req_section.contains("INTERNAL_EXEC_CHATTER"));
-        assert!(!req_section.contains("[dirty_edit_guard"));
-        assert!(user_msg.contains("<UNTRUSTED_AGENT_FINAL_ANSWER>"));
-        assert!(user_msg.contains("FINAL_CANDIDATE_ANSWER"));
+        assert_eq!(reqs.len(), 2);
+        // Step 1 exposes `read_session_turns` tool + compact index + untrusted final answer
+        assert!(reqs[0].tools.iter().any(|t| t.name == "read_session_turns"));
+        let step1_user = reqs[0].messages[1].content.as_deref().unwrap();
+        assert!(step1_user.contains("<SESSION_TURN_INDEX>"));
+        assert!(step1_user.contains("[#2] assistant"));
+        assert!(step1_user.contains("<UNTRUSTED_AGENT_FINAL_ANSWER>"));
+        // Step 2 receives the full Plan B spec fetched on-demand via `read_session_turns`
+        let tool_reply = reqs[1]
+            .messages
+            .iter()
+            .find(|m| m.role == MessageRole::Tool)
+            .and_then(|m| m.content.as_deref())
+            .unwrap();
+        assert!(tool_reply.contains("AGREED_SPEC_PLAN_B: Add /v2/refresh endpoint"));
     }
 }
