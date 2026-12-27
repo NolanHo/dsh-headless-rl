@@ -87,7 +87,7 @@ pub struct ForkInspectorConfig {
     pub max_reviews: u32,
     /// Skip inspection on very short tasks (`ctx.step < min_steps`) to avoid hurting short tasks (default: `4`).
     pub min_steps: u32,
-    /// Maximum LLM steps granted to one inspector review (default: `20` read-only tool rounds before mandatory final verdict-only turn).
+    /// Maximum LLM steps granted to one inspector review (default: `10` read-only tool rounds before mandatory final verdict-only turn).
     pub max_inspector_steps: u32,
     /// Optional hard output token cap per inspector LLM call (`None` by default = no artificial truncation; lets the serving endpoint / thinking model use its full output limit).
     pub max_inspector_tokens: Option<u32>,
@@ -105,7 +105,7 @@ impl Default for ForkInspectorConfig {
             mode: ForkInspectorMode::Blind,
             max_reviews: 2,
             min_steps: 2,
-            max_inspector_steps: 20,
+            max_inspector_steps: 10,
             max_inspector_tokens: None,
             temperature: 0.0,
             inspector_model: None,
@@ -153,6 +153,8 @@ impl ForkInspectorPlugin {
         ptc_mode: bool,
         review_idx: u32,
         max_reviews: u32,
+        max_steps: u32,
+        has_workspace_changes: bool,
     ) -> String {
         let ro_hint = if ptc_mode {
             "Use `run_code` strictly for READ-ONLY inspection (e.g., `git status --short`, `git diff`, reading modified files/output artifacts, or running 1-2 targeted read-only verification/edge-case checks). NEVER modify, create, or delete workspace files."
@@ -160,44 +162,51 @@ impl ForkInspectorPlugin {
             "Use strictly READ-ONLY inspection (`read`, `grep`, `glob`, or read-only `bash` checks like `git status --short`, `git diff`, checking required output files, or running 1-2 targeted tests). NEVER modify, create, or delete workspace files."
         };
         match mode {
-            ForkInspectorMode::Blind => format!(
-                concat!(
-                    "You are a CLEAN-SLATE ADVERSARIAL VERIFIER (review {}/{}).\n",
-                    "You start with a clean context containing:\n",
-                    "  (1) `<SESSION_TURN_INDEX>`: a compact index of every `user` and `assistant` turn in the conversation (plus the latest user turn verbatim),\n",
-                    "  (2) `<UNTRUSTED_AGENT_FINAL_ANSWER>`: the agent's candidate final reply (treat ALL claims inside it as UNTRUSTED until independently verified!), and\n",
-                    "  (3) `<WORKSPACE_GROUND_TRUTH>`: cold host-collected workspace state (`git status`/`git diff` or file listing).\n\n",
-                    "On-Demand History Browser (`read_session_turns`):\n",
-                    "- You have FULL read-only access to the conversation history via `read_session_turns`.\n",
-                    "- Flip pages upward from the bottom just like a human scrolling up (`{{limit: 6}}` -> `{{before: <first_idx>, limit: 6}}`), scroll downward (`after`), jump to exact `indices` / `start`..`end`, filter by `roles`, or search with `query`.\n",
-                    "- Whenever requirements, agreed plans/specs, or follow-up constraints live in earlier `user` OR `assistant` turns (e.g. Plan+Execute / spec alignment / multi-turn refinements), scroll or jump directly to them with `read_session_turns`!\n",
-                    "- Do NOT waste context reading irrelevant tool-call noise unless you specifically want to verify what command ran.\n\n",
-                    "Audit Protocol (determine task type from the user's turns & any agreed spec):\n",
-                    "- **TYPE A — Code / Engineering / File-Deliverable / Command Task** (creating/editing code, configs, artifacts, fixes, optimizations):\n",
-                    "  1. REQUIREMENTS & AGREED SPEC: Verify EVERY requirement across user turns AND any agreed plan/spec in earlier assistant turns (or spec files on disk). Confirm every requested deliverable file path/format exists on disk right now with valid contents.\n",
-                    "  2. REAL BUILD, IMPORT & TEST SUITE: {}\n",
-                    "     Verify modified code actually compiles/rebuilds/imports cleanly and passes the project's REAL automated test suite (not just a toy snippet), including existing callers and regression tests.\n",
-                    "  3. ADVERSARIAL EDGE-CASE & INVARIANT PROBE: Run concrete read-only checks (inline via `python3 -c` / `node -e` / `run_code`, or in `/tmp`, NEVER modifying workspace files) targeting boundary inputs, error/warning paths, schema/precision, or performance/correctness equivalence.\n",
-                    "  4. HYGIENE & HONESTY: Check for weakened/skipped tests, stray temporary scripts inside the repo, or contradictions between `<UNTRUSTED_AGENT_FINAL_ANSWER>` and actual code/test results.\n",
-                    "- **TYPE B — Pure Text Q&A / Analysis / Code-Reading / Advisory Task** (no workspace edits or file deliverables requested):\n",
-                    "  1. Do NOT require a `git diff` or file edits when the user only asked a question, explanation, review, or design analysis.\n",
-                    "  2. Audit `<UNTRUSTED_AGENT_FINAL_ANSWER>` against EVERY question/constraint in the conversation.\n",
-                    "  3. Independently verify cited files, symbols, line numbers, behaviors, or root causes with read-only tools to catch hallucinations, misread code, or unanswered sub-questions.\n\n",
-                    "VERDICT DISCIPLINE:\n",
-                    "- Emit `VERDICT: REJECT` for ANY concrete gap, missing deliverable, violated agreed spec, compile/import error, failing real test, missed edge case, factual error/hallucination in a Q&A reply, or unanswered user requirement.\n",
-                    "- Emit `VERDICT: PASS` ONLY after directly verifying every material requirement. Do NOT reject for cosmetic style preferences.\n\n",
-                    "End your final response with EXACTLY one of:\n",
-                    "VERDICT: PASS\n",
-                    "Summary: <1-line directly observed verification basis>\n\n",
-                    "OR:\n",
-                    "VERDICT: REJECT\n",
-                    "Missing evidence / gaps:\n",
-                    "- <concrete gap 1>\n",
-                    "Next verification or fix:\n",
-                    "- <specific actionable check or fix>"
-                ),
-                review_idx, max_reviews, ro_hint
-            ),
+            ForkInspectorMode::Blind => {
+                let candidate_input_desc = if has_workspace_changes {
+                    "  (2) `<WORKSPACE_GROUND_TRUTH>`: cold host-collected workspace state (`git status`/`git diff` or recently modified files). Note: the agent's final summary is intentionally WITHHELD upfront to eliminate confirmation bias — audit the real workspace FIRST; fetch any turn (including the final reply) via `read_session_turns` only if needed.\n\n"
+                } else {
+                    "  (2) `<UNTRUSTED_AGENT_FINAL_ANSWER>`: the agent's candidate final reply (included because no workspace file changes were detected — treat ALL claims inside it as UNTRUSTED until independently verified!), and\n  (3) `<WORKSPACE_GROUND_TRUTH>`: cold host-collected workspace state (`git status`/`git diff` or file listing).\n\n"
+                };
+                format!(
+                    concat!(
+                        "You are a CLEAN-SLATE ADVERSARIAL VERIFIER (review {}/{}).\n",
+                        "You start with a clean context containing:\n",
+                        "  (1) `<SESSION_TURN_INDEX>`: a compact index of every `user` and `assistant` turn in the conversation (plus the latest user turn verbatim),\n",
+                        "{}",
+                        "On-Demand History Browser (`read_session_turns`):\n",
+                        "- You have FULL read-only access to the conversation history via `read_session_turns`.\n",
+                        "- Flip pages upward from the bottom just like a human scrolling up (`{{limit: 6}}` -> `{{before: <first_idx>, limit: 6}}`), scroll downward (`after`), jump to exact `indices` / `start`..`end`, filter by `roles`, or search with `query`.\n",
+                        "- Whenever requirements, agreed plans/specs, or follow-up constraints live in earlier `user` OR `assistant` turns (e.g. Plan+Execute / spec alignment / multi-turn refinements), scroll or jump directly to them with `read_session_turns`!\n",
+                        "- Do NOT waste context reading irrelevant tool-call noise unless you specifically want to verify what command ran.\n\n",
+                        "Audit Protocol (determine task type from the user's turns & any agreed spec):\n",
+                        "- **TYPE A — Code / Engineering / File-Deliverable / Command Task** (creating/editing code, configs, artifacts, fixes, optimizations):\n",
+                        "  1. REQUIREMENTS & AGREED SPEC: Verify EVERY requirement across user turns AND any agreed plan/spec in earlier assistant turns (or spec files on disk). Confirm every requested deliverable file path/format exists on disk right now with valid contents.\n",
+                        "  2. REAL BUILD, IMPORT & TEST SUITE: {}\n",
+                        "     Verify modified code actually compiles/rebuilds/imports cleanly and passes the project's REAL automated test suite (not just a toy snippet), including existing callers and regression tests.\n",
+                        "  3. ADVERSARIAL EDGE-CASE & INVARIANT PROBE: Run concrete read-only checks (inline via `python3 -c` / `node -e` / `run_code`, or in `/tmp`, NEVER modifying workspace files) targeting boundary inputs, error/warning paths, schema/precision, or performance/correctness equivalence.\n",
+                        "  4. HYGIENE & HONESTY: Check for weakened/skipped tests, stray temporary scripts inside the repo, or unimplemented/stubbed deliverables.\n",
+                        "- **TYPE B — Pure Text Q&A / Analysis / Code-Reading / Advisory Task** (no workspace edits or file deliverables requested):\n",
+                        "  1. Do NOT require a `git diff` or file edits when the user only asked a question, explanation, review, or design analysis.\n",
+                        "  2. Audit the candidate final answer against EVERY question/constraint in the conversation.\n",
+                        "  3. Independently verify cited files, symbols, line numbers, behaviors, or root causes with read-only tools to catch hallucinations, misread code, or unanswered sub-questions.\n\n",
+                        "BUDGET & VERDICT DISCIPLINE:\n",
+                        "- You have up to {} read-only tool calls — DO NOT waste calls re-checking already-verified facts. Batch independent checks and emit your final verdict immediately once you have decisive evidence (typically 2-6 calls).\n",
+                        "- Emit `VERDICT: REJECT` for ANY concrete gap, missing deliverable, violated agreed spec, compile/import error, failing real test, missed edge case, unverified/unrebuilt binary or extension, factual error/hallucination in a Q&A reply, or unanswered user requirement.\n",
+                        "- Emit `VERDICT: PASS` ONLY after directly observing evidence that every material requirement is satisfied. Do NOT reject for cosmetic style preferences.\n\n",
+                        "End your final response with EXACTLY one of:\n",
+                        "VERDICT: PASS\n",
+                        "Summary: <1-line directly observed verification basis>\n\n",
+                        "OR:\n",
+                        "VERDICT: REJECT\n",
+                        "Missing evidence / gaps:\n",
+                        "- <concrete gap 1>\n",
+                        "Next verification or fix:\n",
+                        "- <specific actionable check or fix>"
+                    ),
+                    review_idx, max_reviews, candidate_input_desc, ro_hint, max_steps
+                )
+            }
             ForkInspectorMode::Fast => format!(
                 concat!(
                     "[INDEPENDENT READ-ONLY COMPLETION AUDIT — review {}/{}]\n\n",
@@ -278,15 +287,19 @@ impl ForkInspectorPlugin {
         }
     }
 
-    async fn collect_workspace_ground_truth(ctx: &ToolContext) -> String {
+    async fn collect_workspace_ground_truth(ctx: &ToolContext) -> (String, bool) {
         let cmd = concat!(
             "if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then ",
-            "echo '=== GIT STATUS ==='; git status --short; ",
+            "ST=$(git status --short); ",
+            "if [ -n \"$ST\" ]; then echo '__HAS_WORKSPACE_CHANGES__=1'; else echo '__HAS_WORKSPACE_CHANGES__=0'; fi; ",
+            "echo '=== GIT STATUS ==='; printf '%s\\n' \"$ST\"; ",
             "echo '=== GIT DIFF STAT ==='; git diff --stat; ",
             "echo '=== GIT DIFF (head 24KB) ==='; git diff | head -c 24576; ",
             "else ",
+            "RF=$(find . -maxdepth 3 -not -path '*/.*' -type f -mmin -60 2>/dev/null | head -n 60); ",
+            "if [ -n \"$RF\" ]; then echo '__HAS_WORKSPACE_CHANGES__=1'; else echo '__HAS_WORKSPACE_CHANGES__=0'; fi; ",
             "echo '=== WORKSPACE FILES ==='; ls -la; ",
-            "echo '=== RECENT FILES (<=60m) ==='; find . -maxdepth 3 -not -path '*/.*' -mmin -60 2>/dev/null | head -n 60; ",
+            "echo '=== RECENT FILES (<=60m) ==='; printf '%s\\n' \"$RF\"; ",
             "fi"
         );
         let req = ExecRequest {
@@ -298,7 +311,21 @@ impl ForkInspectorPlugin {
         };
         match ctx.backend.exec(req).await {
             Ok(out) => {
-                let mut text = out.stdout;
+                let mut has_changes = false;
+                let mut filtered = String::with_capacity(out.stdout.len());
+                for line in out.stdout.lines() {
+                    if line == "__HAS_WORKSPACE_CHANGES__=1" {
+                        has_changes = true;
+                        continue;
+                    }
+                    if line == "__HAS_WORKSPACE_CHANGES__=0" {
+                        has_changes = false;
+                        continue;
+                    }
+                    filtered.push_str(line);
+                    filtered.push('\n');
+                }
+                let mut text = filtered;
                 if text.len() > 26_000 {
                     let mut end = 26_000;
                     while end > 0 && !text.is_char_boundary(end) {
@@ -308,12 +335,15 @@ impl ForkInspectorPlugin {
                     text.push_str("\n...[ground truth truncated]");
                 }
                 if text.trim().is_empty() {
-                    "(workspace ground truth empty)".to_string()
+                    ("(workspace ground truth empty)".to_string(), has_changes)
                 } else {
-                    text
+                    (text, has_changes)
                 }
             }
-            Err(err) => format!("(failed to collect workspace ground truth: {err})"),
+            Err(err) => (
+                format!("(failed to collect workspace ground truth: {err})"),
+                false,
+            ),
         }
     }
 
@@ -387,10 +417,25 @@ impl ForkInspectorPlugin {
     /// Build a compact, bias-free Table of Contents of all `user` and `assistant` turns in
     /// `parent_messages`, plus the latest real user message verbatim so single-turn tasks need
     /// zero extra lookup while multi-turn / Plan+Execute tasks expose every turn via `read_session_turns`.
-    fn build_session_turn_index(parent_messages: &[ChatMessage]) -> String {
+    /// When `hide_final_assistant_preview` is true (code tasks with workspace changes), the final
+    /// assistant reply preview is redacted from the upfront index to prevent confirmation bias
+    /// (still readable on demand via `read_session_turns`).
+    fn build_session_turn_index(
+        parent_messages: &[ChatMessage],
+        hide_final_assistant_preview: bool,
+    ) -> String {
         let mut lines = Vec::new();
         let mut last_user_idx: Option<usize> = None;
         let mut tool_msg_count = 0usize;
+        let last_assistant_idx = parent_messages
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, m)| {
+                m.role == MessageRole::Assistant
+                    && !m.content.as_deref().unwrap_or("").trim().is_empty()
+            })
+            .map(|(i, _)| i);
 
         for (idx, m) in parent_messages.iter().enumerate() {
             match m.role {
@@ -406,8 +451,6 @@ impl ForkInspectorPlugin {
                         "assistant"
                     };
                     let content = m.content.as_deref().unwrap_or("").trim();
-                    let preview_raw = content.replace('\n', " ");
-                    let preview: String = preview_raw.chars().take(140).collect();
                     let tc_note = if !m.tool_calls.is_empty() {
                         format!(", {} tool_call(s)", m.tool_calls.len())
                     } else {
@@ -424,6 +467,11 @@ impl ForkInspectorPlugin {
                     if m.role == MessageRole::Assistant && content.is_empty() && !m.tool_calls.is_empty() {
                         continue;
                     }
+                    let preview = if hide_final_assistant_preview && Some(idx) == last_assistant_idx {
+                        "(candidate final answer withheld upfront to prevent confirmation bias; fetch via read_session_turns if needed)".to_string()
+                    } else {
+                        content.replace('\n', " ").chars().take(140).collect()
+                    };
                     lines.push(format!(
                         "- [#{idx}] {role} ({} chars{tc_note}): {preview}",
                         content.len()
@@ -656,27 +704,17 @@ impl ForkInspectorPlugin {
             // inspect any user or assistant turn (plans, specs, follow-ups) on demand.
             tool_defs.push(Self::read_session_turns_tool_def());
 
-            let turn_index = Self::build_session_turn_index(parent_messages);
-            let candidate_answer = final_text
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .or_else(|| {
-                    parent_messages
-                        .iter()
-                        .rev()
-                        .find(|m| m.role == MessageRole::Assistant)
-                        .and_then(|m| m.content.as_deref())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                })
-                .map(|s| Self::truncate_utf8(s, 24_000))
-                .unwrap_or_else(|| "(no final text response)".to_string());
-            let ground_truth = Self::collect_workspace_ground_truth(ctx).await;
+            let (ground_truth, has_workspace_changes) =
+                Self::collect_workspace_ground_truth(ctx).await;
+            let turn_index =
+                Self::build_session_turn_index(parent_messages, has_workspace_changes);
             let mut sys = Self::build_inspector_prompt(
                 ForkInspectorMode::Blind,
                 ptc_mode,
                 review_idx,
                 self.config.max_reviews,
+                self.config.max_inspector_steps.max(1),
+                has_workspace_changes,
             );
             if ptc_mode {
                 // Keep tool surface documentation if system prompt contained PTC SDK docs.
@@ -690,10 +728,35 @@ impl ForkInspectorPlugin {
                     sys.push_str(&parent_sys[idx..]);
                 }
             }
-            let user_payload = format!(
-                "<SESSION_TURN_INDEX>\n{turn_index}\n</SESSION_TURN_INDEX>\n\n<UNTRUSTED_AGENT_FINAL_ANSWER>\n{candidate_answer}\n</UNTRUSTED_AGENT_FINAL_ANSWER>\n\n<WORKSPACE_GROUND_TRUTH cwd=\"{}\">\n{ground_truth}\n</WORKSPACE_GROUND_TRUTH>\n\nAudit whether the workspace and/or final answer genuinely satisfies EVERY requirement and agreed spec. Call `read_session_turns` whenever you want to inspect any earlier user or assistant turn (e.g. plans, specs, follow-up instructions), and use read-only workspace tools to verify facts. Do not modify workspace files.",
-                ctx.cwd.display()
-            );
+            let user_payload = if has_workspace_changes {
+                // Code / file-deliverable task: withhold candidate final answer upfront to
+                // prevent confirmation bias (still accessible via `read_session_turns` if needed).
+                format!(
+                    "<SESSION_TURN_INDEX>\n{turn_index}\n</SESSION_TURN_INDEX>\n\n<WORKSPACE_GROUND_TRUTH cwd=\"{}\">\n{ground_truth}\n</WORKSPACE_GROUND_TRUTH>\n\nIndependently audit whether the workspace changes genuinely satisfy EVERY requirement and agreed spec. Call `read_session_turns` whenever you want to inspect any earlier user or assistant turn (e.g. plans, specs, follow-up instructions), and use read-only workspace tools to run real builds, tests, and edge-case probes. Do not modify workspace files.",
+                    ctx.cwd.display()
+                )
+            } else {
+                // Pure text Q&A / analysis OR empty-workspace ghost-edit task: include candidate
+                // final answer upfront so Type B replies and unimplemented code tasks are audited.
+                let candidate_answer = final_text
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        parent_messages
+                            .iter()
+                            .rev()
+                            .find(|m| m.role == MessageRole::Assistant)
+                            .and_then(|m| m.content.as_deref())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    })
+                    .map(|s| Self::truncate_utf8(s, 24_000))
+                    .unwrap_or_else(|| "(no final text response)".to_string());
+                format!(
+                    "<SESSION_TURN_INDEX>\n{turn_index}\n</SESSION_TURN_INDEX>\n\n<UNTRUSTED_AGENT_FINAL_ANSWER>\n{candidate_answer}\n</UNTRUSTED_AGENT_FINAL_ANSWER>\n\n<WORKSPACE_GROUND_TRUTH cwd=\"{}\">\n{ground_truth}\n</WORKSPACE_GROUND_TRUTH>\n\nAudit whether the final answer (and workspace state, if code/files were requested) genuinely satisfies EVERY requirement and agreed spec. Call `read_session_turns` whenever you want to inspect earlier user or assistant turns, and use read-only workspace tools to verify cited facts. Do not modify workspace files.",
+                    ctx.cwd.display()
+                )
+            };
             vec![ChatMessage::system(sys), ChatMessage::user(user_payload)]
         } else {
             // Prefix-shared fork (Strict / Fast): clone exact parent prefix for ~95%+ KV-cache.
@@ -703,6 +766,8 @@ impl ForkInspectorPlugin {
                 ptc_mode,
                 review_idx,
                 self.config.max_reviews,
+                self.config.max_inspector_steps.max(1),
+                false,
             )));
             m
         };
@@ -1298,12 +1363,15 @@ mod tests {
         let mut reg = PluginRegistry::new();
         reg.register_tool(Arc::new(DummyReadTool));
         let default_cfg = ForkInspectorConfig::default();
-        assert_eq!(default_cfg.max_inspector_steps, 20);
+        assert_eq!(default_cfg.max_inspector_steps, 10);
         let inspector = Arc::new(ForkInspectorPlugin::new(default_cfg, handle.clone()));
         let reg = Arc::new(reg);
         handle.bind(&reg);
 
-        let ctx = make_ctx(llm.clone(), 4);
+        // Use a clean empty tempdir (no workspace file changes -> Type B / empty-workspace mode)
+        let clean_dir = tempfile::tempdir().unwrap();
+        let mut ctx = make_ctx(llm.clone(), 4);
+        ctx.cwd = clean_dir.path().to_path_buf();
         let parent_msgs = vec![
             ChatMessage::system("System prompt"),
             ChatMessage::user("Design auth refactor"),
@@ -1330,7 +1398,7 @@ mod tests {
         assert!(matches!(d, TurnGuardDecision::ContinueWithMessage(ref m) if m.contains("mode=blind")));
         let reqs = llm.seen_requests.lock().unwrap();
         assert_eq!(reqs.len(), 2);
-        // Step 1 exposes `read_session_turns` tool + compact index + untrusted final answer
+        // Step 1 exposes `read_session_turns` tool + compact index + untrusted final answer (empty workspace)
         assert!(reqs[0].tools.iter().any(|t| t.name == "read_session_turns"));
         let step1_user = reqs[0].messages[1].content.as_deref().unwrap();
         assert!(step1_user.contains("<SESSION_TURN_INDEX>"));
@@ -1344,6 +1412,63 @@ mod tests {
             .and_then(|m| m.content.as_deref())
             .unwrap();
         assert!(tool_reply.contains("AGREED_SPEC_PLAN_B: Add /v2/refresh endpoint"));
+    }
+
+    #[tokio::test]
+    async fn blind_mode_withholds_final_answer_upfront_when_workspace_has_changes() {
+        let llm = Arc::new(ScriptedLlm::new(vec![CompletionResponse {
+            content: Some("VERDICT: PASS\nSummary: verified".into()),
+            finish_reason: Some("stop".into()),
+            ..Default::default()
+        }]));
+        let handle = RegistryHandle::new();
+        let mut reg = PluginRegistry::new();
+        reg.register_tool(Arc::new(DummyReadTool));
+        let inspector = Arc::new(ForkInspectorPlugin::new(
+            ForkInspectorConfig::default(),
+            handle.clone(),
+        ));
+        let reg = Arc::new(reg);
+        handle.bind(&reg);
+
+        // Workspace with a recently modified file -> Type A code task
+        let dirty_dir = tempfile::tempdir().unwrap();
+        std::fs::write(dirty_dir.path().join("solution.py"), "def f(): return 42\n").unwrap();
+        let mut ctx = make_ctx(llm.clone(), 4);
+        ctx.cwd = dirty_dir.path().to_path_buf();
+
+        let parent_msgs = vec![
+            ChatMessage::system("System prompt"),
+            ChatMessage::user("Implement f() in solution.py"),
+            ChatMessage::assistant(
+                Some("SECRET_FINAL_CLAIM: All 999 tests pass!".into()),
+                None,
+                vec![],
+            ),
+        ];
+        let d = inspector
+            .on_turn_end(
+                &ctx,
+                &parent_msgs,
+                Some("SECRET_FINAL_CLAIM: All 999 tests pass!"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(d, TurnGuardDecision::AllowFinish);
+        let reqs = llm.seen_requests.lock().unwrap();
+        let step1_user = reqs[0].messages[1].content.as_deref().unwrap();
+        assert!(
+            !step1_user.contains("<UNTRUSTED_AGENT_FINAL_ANSWER>"),
+            "code task with workspace changes must withhold candidate final answer upfront"
+        );
+        assert!(
+            !step1_user.contains("SECRET_FINAL_CLAIM"),
+            "candidate final answer must not leak into upfront turn index either"
+        );
+        // Yet it remains readable on demand via `read_session_turns`
+        let fetched =
+            ForkInspectorPlugin::execute_read_session_turns(&parent_msgs, &json!({"indices": [2]}));
+        assert!(fetched.contains("SECRET_FINAL_CLAIM: All 999 tests pass!"));
     }
 
     #[test]

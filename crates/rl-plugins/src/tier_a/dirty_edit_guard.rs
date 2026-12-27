@@ -59,9 +59,17 @@ const VERIFY_PATTERNS: &[&str] = &[
     "benchmark",
     "python3 -c",
     "python -c",
+    "python3 ",
+    "python ",
     "node -e",
+    "node ",
     "ruby -e",
     "ruby -I",
+    "ruby ",
+    "cargo run",
+    "go run",
+    "verify",
+    "check",
     "phpunit",
     "dotnet test",
     "zig test",
@@ -78,6 +86,12 @@ const SHELL_MUTATION_PATTERNS: &[&str] = &[
     "cat <<",
     "git checkout",
     "git reset",
+    "rm -",
+    "mv ",
+    "cp ",
+    "write_text(",
+    "write_bytes(",
+    "fs.writefile",
 ];
 
 const FAILURE_OUTPUT_MARKERS: &[&str] = &[
@@ -148,11 +162,24 @@ impl DirtyEditGuardPlugin {
     fn is_verification_command(cmd: &str) -> bool {
         let low = cmd.to_ascii_lowercase();
         VERIFY_PATTERNS.iter().any(|p| low.contains(p))
+            || low.trim_start().starts_with("./")
     }
 
     fn is_shell_mutation_command(cmd: &str) -> bool {
         let low = cmd.to_ascii_lowercase();
         if SHELL_MUTATION_PATTERNS.iter().any(|p| low.contains(p)) {
+            return true;
+        }
+        // Detect output redirection (`>` / `>>`) while ignoring `2>&1`, `>/dev/null`, `>=`, `=>`, `->`.
+        let sanitized = low
+            .replace("2>&1", "")
+            .replace("1>&2", "")
+            .replace(">/dev/null", "")
+            .replace("> /dev/null", "")
+            .replace(">=", "")
+            .replace("=>", "")
+            .replace("->", "");
+        if sanitized.contains(" > ") || sanitized.contains(">>") {
             return true;
         }
         false
@@ -243,6 +270,7 @@ impl PreToolHook for DirtyEditGuardPlugin {
         if EDIT_TOOLS.contains(&call.name.as_str()) {
             st.dirty = true;
             st.last_verification_failed = false;
+            st.pending_verify_cmd = None;
             for p in Self::extract_file_paths(call) {
                 st.dirty_files.insert(p);
             }
@@ -256,11 +284,12 @@ impl PreToolHook for DirtyEditGuardPlugin {
                 .or_else(|| call.arguments.get("cmd"))
                 .and_then(|v| v.as_str())
             {
-                if Self::is_verification_command(cmd) {
+                if Self::is_shell_mutation_command(cmd) {
+                    st.dirty = true;
+                    st.pending_verify_cmd = None;
+                } else if Self::is_verification_command(cmd) {
                     let preview: String = cmd.chars().take(120).collect();
                     st.pending_verify_cmd = Some(preview);
-                } else if Self::is_shell_mutation_command(cmd) {
-                    st.dirty = true;
                 }
             }
         }
@@ -526,5 +555,60 @@ mod tests {
             guard.on_turn_end(&ctx, &[], None).await.unwrap(),
             TurnGuardDecision::AllowFinish
         );
+    }
+
+    #[tokio::test]
+    async fn allows_clean_non_git_script_verification_and_blocks_edit_after_test() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = make_ctx(tmp.path().to_path_buf());
+        let guard = DirtyEditGuardPlugin::new(DirtyEditGuardConfig::default());
+
+        // Write a non-git script in /app-like directory
+        let write_call = ToolCall {
+            id: "w1".into(),
+            name: "write".into(),
+            arguments: json!({"file_path": "verify_outputs.py"}),
+        };
+        guard.before_tool(&ctx, &write_call).await.unwrap();
+
+        // Running `python3 verify_outputs.py` cleanly clears dirty state
+        let verify_bash = ToolCall {
+            id: "b1".into(),
+            name: "bash".into(),
+            arguments: json!({"command": "python3 verify_outputs.py"}),
+        };
+        guard.before_tool(&ctx, &verify_bash).await.unwrap();
+        let run_code_call = ToolCall {
+            id: "rc1".into(),
+            name: "run_code".into(),
+            arguments: json!({"code": "..."}),
+        };
+        let mut ok_res = ToolResult {
+            call_id: "rc1".into(),
+            name: "run_code".into(),
+            content: "ALL CHECKS PASSED".into(),
+            is_error: false,
+            metadata: None,
+        };
+        guard
+            .after_tool(&ctx, &run_code_call, &mut ok_res)
+            .await
+            .unwrap();
+        assert_eq!(
+            guard.on_turn_end(&ctx, &[], None).await.unwrap(),
+            TurnGuardDecision::AllowFinish
+        );
+
+        // Edit AFTER test inside same turn invalidates pending verification
+        guard.before_tool(&ctx, &verify_bash).await.unwrap();
+        guard.before_tool(&ctx, &write_call).await.unwrap();
+        guard
+            .after_tool(&ctx, &run_code_call, &mut ok_res)
+            .await
+            .unwrap();
+        assert!(matches!(
+            guard.on_turn_end(&ctx, &[], None).await.unwrap(),
+            TurnGuardDecision::ContinueWithMessage(_)
+        ));
     }
 }

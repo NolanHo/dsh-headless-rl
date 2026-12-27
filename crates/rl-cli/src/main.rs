@@ -253,8 +253,8 @@ struct SharedEndpointArgs {
     #[arg(long, env = "DSH_RL_FORK_INSPECTOR_MIN_STEPS", default_value_t = 2)]
     fork_inspector_min_steps: u32,
 
-    /// Maximum read-only tool rounds per `ForkInspectorPlugin` audit before mandatory final verdict turn (default: 20).
-    #[arg(long, env = "DSH_RL_FORK_INSPECTOR_MAX_STEPS", default_value_t = 20)]
+    /// Maximum read-only tool rounds per `ForkInspectorPlugin` audit before mandatory final verdict turn (default: 10).
+    #[arg(long, env = "DSH_RL_FORK_INSPECTOR_MAX_STEPS", default_value_t = 10)]
     fork_inspector_max_steps: u32,
 
     /// Optional per-call Python execution timeout in milliseconds for `run_code` (default: 180000; paused during host tool calls).
