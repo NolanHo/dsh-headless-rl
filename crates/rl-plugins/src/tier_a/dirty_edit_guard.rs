@@ -277,20 +277,19 @@ impl PreToolHook for DirtyEditGuardPlugin {
             if call.name == "edit_and_run" {
                 st.pending_verify_cmd = Some("edit_and_run".to_string());
             }
-        } else if call.name == "bash" {
-            if let Some(cmd) = call
+        } else if call.name == "bash"
+            && let Some(cmd) = call
                 .arguments
                 .get("command")
                 .or_else(|| call.arguments.get("cmd"))
                 .and_then(|v| v.as_str())
-            {
-                if Self::is_shell_mutation_command(cmd) {
-                    st.dirty = true;
-                    st.pending_verify_cmd = None;
-                } else if Self::is_verification_command(cmd) {
-                    let preview: String = cmd.chars().take(120).collect();
-                    st.pending_verify_cmd = Some(preview);
-                }
+        {
+            if Self::is_shell_mutation_command(cmd) {
+                st.dirty = true;
+                st.pending_verify_cmd = None;
+            } else if Self::is_verification_command(cmd) {
+                let preview: String = cmd.chars().take(120).collect();
+                st.pending_verify_cmd = Some(preview);
             }
         }
 
@@ -476,7 +475,7 @@ mod tests {
             step: 5,
             delegation_depth: 0,
             max_delegation_depth: 2,
-            backend: Arc::new(LocalBackend::default()),
+            backend: Arc::new(LocalBackend),
             llm: Arc::new(DummyLlm),
             model: "test".into(),
             env: Default::default(),

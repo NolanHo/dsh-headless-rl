@@ -206,9 +206,10 @@ pub async fn register_tier_b(
     };
 
     let fork_inspector = if cfg.enable_fork_inspector {
-        let inspector = Arc::new(ForkInspectorPlugin::new(
+        let inspector = Arc::new(ForkInspectorPlugin::with_goal_plugin(
             cfg.fork_inspector,
             registry_handle,
+            goal.clone(),
         ));
         registry.register_pre_tool(inspector.clone());
         registry.register_turn_guard(inspector.clone());

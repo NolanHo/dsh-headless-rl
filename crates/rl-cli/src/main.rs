@@ -257,6 +257,10 @@ struct SharedEndpointArgs {
     #[arg(long, env = "DSH_RL_FORK_INSPECTOR_MAX_STEPS", default_value_t = 10)]
     fork_inspector_max_steps: u32,
 
+    /// Opt-in: trigger `ForkInspectorPlugin` ONLY when exiting an active goal (`goal(complete)` or goal max-rounds); plain non-goal turns skip the verifier, and `REJECT` re-opens the goal.
+    #[arg(long, env = "DSH_RL_FORK_INSPECTOR_GOAL_GATED", default_value_t = false)]
+    fork_inspector_goal_gated: bool,
+
     /// Optional per-call Python execution timeout in milliseconds for `run_code` (default: 180000; paused during host tool calls).
     #[arg(long, env = "DSH_RL_PTC_TIMEOUT_MS")]
     ptc_timeout_ms: Option<u64>,
@@ -730,7 +734,7 @@ fn resolve_plugin_switches(
             switches.kagari_constitution = false;
         }
     }
-    if defaults.self_goal {
+    if defaults.self_goal || defaults.fork_inspector_goal_gated {
         switches.goal = true;
     }
     let file_map = load_plugins_config(defaults.plugins_config.as_deref())?;
@@ -796,6 +800,7 @@ async fn build_episode_runtime(
     fork_inspector_max_reviews: u32,
     fork_inspector_min_steps: u32,
     fork_inspector_max_steps: u32,
+    fork_inspector_goal_gated: bool,
     constitution: ConstitutionConfig,
     ledger_path: Option<PathBuf>,
     scratch_dir: PathBuf,
@@ -818,8 +823,14 @@ async fn build_episode_runtime(
     // and `economic_compact` provides its controller to `CompactionPlugin`.
     let mut sol_pi_cfg = SolPiConfig::default();
     sol_pi_cfg.ledger.path = ledger_path;
+    let self_goal_enabled = constitution.enable_self_goal;
     let mut effective_constitution = constitution;
     effective_constitution.ptc_mode = ptc_mode == PtcMode::Pure;
+    // When `goal` plugin is enabled, `GoalPromptSection` renders mode-accurate `<self_goal_protocol>`
+    // independently of `kagari_constitution` (so self-goal works even when constitution is OFF).
+    if switches.goal && self_goal_enabled {
+        effective_constitution.enable_self_goal = false;
+    }
     if effective_constitution.profile.is_ptc_syntax() && ptc_mode == PtcMode::Off {
         tracing::warn!(
             "PTC constitution requested with ptc_mode=off; falling back to `rl` constitution profile"
@@ -885,6 +896,9 @@ async fn build_episode_runtime(
     tb_cfg.goal.initial_goal = goal;
     tb_cfg.goal.max_rounds = goal_max_rounds;
     tb_cfg.goal.ptc_mode = ptc_mode == PtcMode::Pure;
+    tb_cfg.goal.ptc_ts_syntax = ptc_mode == PtcMode::Pure && ptc_lang == PtcLang::Ts;
+    tb_cfg.goal.self_goal_prompt = self_goal_enabled;
+    tb_cfg.goal.goal_gated_audit = enable_fork_inspector && fork_inspector_goal_gated;
     tb_cfg.enable_fork_inspector = enable_fork_inspector;
     tb_cfg.fork_inspector.mode = fork_inspector_mode;
     tb_cfg.fork_inspector.inspector_model = fork_inspector_model;
@@ -892,6 +906,7 @@ async fn build_episode_runtime(
     tb_cfg.fork_inspector.max_reviews = fork_inspector_max_reviews;
     tb_cfg.fork_inspector.min_steps = fork_inspector_min_steps;
     tb_cfg.fork_inspector.max_inspector_steps = fork_inspector_max_steps;
+    tb_cfg.fork_inspector.goal_gated = fork_inspector_goal_gated;
     switches.apply_to_tier_b(&mut tb_cfg);
     let tier_b = Some(register_tier_b(&mut registry, registry_handle.clone(), tb_cfg).await?);
 
@@ -1141,6 +1156,7 @@ async fn handle_rpc_request(
                     defaults.fork_inspector_max_reviews,
                     defaults.fork_inspector_min_steps,
                     defaults.fork_inspector_max_steps,
+                    defaults.fork_inspector_goal_gated,
                     ConstitutionConfig {
                         profile: resolve_constitution_profile(
                             &defaults.constitution_profile,
@@ -1495,6 +1511,7 @@ async fn main() -> Result<()> {
                 endpoint.fork_inspector_max_reviews,
                 endpoint.fork_inspector_min_steps,
                 endpoint.fork_inspector_max_steps,
+                endpoint.fork_inspector_goal_gated,
                 ConstitutionConfig {
                     profile: resolve_constitution_profile(
                         &endpoint.constitution_profile,
@@ -1689,6 +1706,7 @@ async fn main() -> Result<()> {
                         ep.fork_inspector_max_reviews,
                         ep.fork_inspector_min_steps,
                         ep.fork_inspector_max_steps,
+                        ep.fork_inspector_goal_gated,
                         ConstitutionConfig {
                             profile: resolve_constitution_profile(
                                 &ep.constitution_profile,
@@ -1867,6 +1885,7 @@ async fn main() -> Result<()> {
                         ep.fork_inspector_max_reviews,
                         ep.fork_inspector_min_steps,
                         ep.fork_inspector_max_steps,
+                        ep.fork_inspector_goal_gated,
                         ConstitutionConfig {
                             profile: resolve_constitution_profile(
                                 &ep.constitution_profile,

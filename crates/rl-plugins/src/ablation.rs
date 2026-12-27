@@ -313,6 +313,7 @@ pub struct PluginSwitchSet {
 impl Default for PluginSwitchSet {
     /// Ablation-proven RL defaults: builtin-6 + safe `admission` + 64 KiB `spill_policy`
     /// + `compaction` + `observation_pack` + `kagari_constitution` (+ zero-overhead `skills`/`mcp`/`goal`).
+    ///
     /// Experimental/low-adoption/harmful plugins remain 100% toggleable via `--enable-plugin`.
     fn default() -> Self {
         Self {

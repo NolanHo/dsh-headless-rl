@@ -35,6 +35,15 @@ pub struct GoalConfig {
     /// When true (Pure-PTC mode), continuation reminders use `tools.goal(...)` syntax.
     #[serde(default)]
     pub ptc_mode: bool,
+    /// When true alongside `ptc_mode`, format examples in TypeScript (`await tools.goal({ ... })`).
+    #[serde(default)]
+    pub ptc_ts_syntax: bool,
+    /// When true and `initial_goal` is `None`, render static KV-cache-safe self-goal guidance.
+    #[serde(default)]
+    pub self_goal_prompt: bool,
+    /// When true, remind the model that `goal(complete)` triggers an independent read-only audit.
+    #[serde(default)]
+    pub goal_gated_audit: bool,
 }
 
 impl Default for GoalConfig {
@@ -44,6 +53,9 @@ impl Default for GoalConfig {
             initial_goal: None,
             success_criteria: Vec::new(),
             ptc_mode: false,
+            ptc_ts_syntax: false,
+            self_goal_prompt: false,
+            goal_gated_audit: false,
         }
     }
 }
@@ -56,16 +68,22 @@ pub struct GoalState {
     pub round: u32,
     pub completed: bool,
     pub completion_summary: Option<String>,
+    #[serde(default)]
+    pub has_ever_set_goal: bool,
+    #[serde(default)]
+    pub pending_exit_audit: bool,
 }
 
 impl GoalState {
     fn from_config(cfg: &GoalConfig) -> Self {
+        let initial_goal = cfg
+            .initial_goal
+            .as_ref()
+            .map(|g| g.trim().to_string())
+            .filter(|g| !g.is_empty());
+        let has_initial = initial_goal.is_some();
         Self {
-            goal: cfg
-                .initial_goal
-                .as_ref()
-                .map(|g| g.trim().to_string())
-                .filter(|g| !g.is_empty()),
+            goal: initial_goal,
             criteria: cfg
                 .success_criteria
                 .iter()
@@ -75,6 +93,8 @@ impl GoalState {
             round: 0,
             completed: false,
             completion_summary: None,
+            has_ever_set_goal: has_initial,
+            pending_exit_audit: false,
         }
     }
 }
@@ -154,6 +174,34 @@ impl GoalPlugin {
     /// Return a cloned snapshot of the current `GoalState` for `session_id`.
     pub fn state_snapshot(&self, session_id: &str) -> GoalState {
         self.store.snapshot(session_id)
+    }
+
+    /// Consume a pending goal-exit transition for goal-gated completion audit.
+    ///
+    /// Returns `Some(GoalState)` when the model explicitly called `goal(action="complete")`
+    /// since the last audit (or when an active uncompleted goal exhausted `max_rounds`), and
+    /// clears `pending_exit_audit` so subsequent non-goal turns are not audited.
+    pub fn take_exit_audit_target(&self, session_id: &str) -> Option<GoalState> {
+        self.store.with_session(session_id, |state, cfg| {
+            if state.pending_exit_audit {
+                state.pending_exit_audit = false;
+                return Some(state.clone());
+            }
+            if state.goal.is_some() && !state.completed && state.round >= cfg.max_rounds {
+                return Some(state.clone());
+            }
+            None
+        })
+    }
+
+    /// Re-open a completed goal after an independent audit returns `VERDICT: REJECT`.
+    pub fn reopen_goal(&self, session_id: &str) {
+        self.store.with_session(session_id, |state, _| {
+            if state.goal.is_some() {
+                state.completed = false;
+                state.pending_exit_audit = false;
+            }
+        });
     }
 }
 
@@ -262,8 +310,16 @@ impl Tool for GoalTool {
                         s.round = 0;
                         s.completed = false;
                         s.completion_summary = None;
+                        s.has_ever_set_goal = true;
+                        s.pending_exit_audit = false;
                         (s.clone(), cfg.max_rounds)
                     });
+                tracing::info!(
+                    session_id = %ctx.session_id,
+                    action = "set",
+                    criteria_count = state.criteria.len(),
+                    "goal updated"
+                );
 
                 Ok(ToolResult {
                     call_id: String::new(),
@@ -296,20 +352,29 @@ impl Tool for GoalTool {
                     }
                     s.completed = true;
                     s.completion_summary = Some(summary.to_string());
+                    s.pending_exit_audit = true;
                     Ok((s.clone(), cfg.max_rounds))
                 });
 
                 match outcome {
-                    Ok((state, max_rounds)) => Ok(ToolResult {
-                        call_id: String::new(),
-                        name: "goal".to_string(),
-                        content: format!(
-                            "Goal marked completed.\n{}",
-                            format_goal_status(&state, max_rounds)
-                        ),
-                        is_error: false,
-                        metadata: Some(json!({ "state": state, "max_rounds": max_rounds })),
-                    }),
+                    Ok((state, max_rounds)) => {
+                        tracing::info!(
+                            session_id = %ctx.session_id,
+                            action = "complete",
+                            round = state.round,
+                            "goal marked completed"
+                        );
+                        Ok(ToolResult {
+                            call_id: String::new(),
+                            name: "goal".to_string(),
+                            content: format!(
+                                "Goal marked completed.\n{}",
+                                format_goal_status(&state, max_rounds)
+                            ),
+                            is_error: false,
+                            metadata: Some(json!({ "state": state, "max_rounds": max_rounds })),
+                        })
+                    }
                     Err(msg) => Ok(ToolResult {
                         call_id: String::new(),
                         name: "goal".to_string(),
@@ -326,8 +391,10 @@ impl Tool for GoalTool {
                     s.round = 0;
                     s.completed = false;
                     s.completion_summary = None;
+                    s.pending_exit_audit = false;
                     s.clone()
                 });
+                tracing::info!(session_id = %ctx.session_id, action = "clear", "goal cleared");
                 Ok(ToolResult {
                     call_id: String::new(),
                     name: "goal".to_string(),
@@ -373,6 +440,26 @@ fn format_goal_status(state: &GoalState, max_rounds: u32) -> String {
     lines.join("\n")
 }
 
+fn format_goal_set_call(cfg: &GoalConfig) -> &'static str {
+    if cfg.ptc_mode && cfg.ptc_ts_syntax {
+        "await tools.goal({ action: \"set\", goal: \"...\", criteria: [\"<observable check>\", ...] })"
+    } else if cfg.ptc_mode {
+        "tools.goal(action=\"set\", goal=\"...\", criteria=[\"<observable check>\", ...])"
+    } else {
+        "goal(action=\"set\", goal=\"...\", criteria=[\"<observable check>\", ...])"
+    }
+}
+
+fn format_goal_complete_call(cfg: &GoalConfig) -> &'static str {
+    if cfg.ptc_mode && cfg.ptc_ts_syntax {
+        "await tools.goal({ action: \"complete\", summary: \"...\" })"
+    } else if cfg.ptc_mode {
+        "tools.goal(action=\"complete\", summary=\"...\")"
+    } else {
+        "goal(action=\"complete\", summary=\"...\")"
+    }
+}
+
 /// System prompt section injecting the active goal, round progress, and acceptance criteria.
 pub struct GoalPromptSection {
     store: GoalStore,
@@ -389,44 +476,57 @@ impl PromptSection for GoalPromptSection {
 
     fn render(&self, _ctx: &ToolContext) -> Option<String> {
         // Keep the System Prompt 100% immutable across steps so KV-cache prefixes are never
-        // invalidated mid-episode. Only render pre-seeded static `initial_goal` (no mutable
-        // round counter); dynamically set goals live in the append-only conversation history
-        // and `GoalTurnGuard` continuation messages.
+        // invalidated mid-episode. Only render pre-seeded static `initial_goal` or static
+        // `self_goal_prompt` guidance (no mutable round counter); dynamically set goals live
+        // in the append-only conversation history and `GoalTurnGuard` continuation messages.
         let cfg = &self.store.config;
-        let goal = cfg
+        let complete_call = format_goal_complete_call(cfg);
+        if let Some(goal) = cfg
             .initial_goal
             .as_deref()
             .map(str::trim)
-            .filter(|g| !g.is_empty())?;
-
-        let complete_call = if cfg.ptc_mode {
-            "tools.goal(action=\"complete\", summary=\"...\")"
-        } else {
-            "goal(action=\"complete\", summary=\"...\")"
-        };
-
-        let mut lines = vec![
-            "<active_goal>".to_string(),
-            format!("Goal: {goal}"),
-            format!("Max continuation rounds: {}", cfg.max_rounds),
-        ];
-        let criteria: Vec<&str> = cfg
-            .success_criteria
-            .iter()
-            .map(|c| c.trim())
-            .filter(|c| !c.is_empty())
-            .collect();
-        if !criteria.is_empty() {
-            lines.push("Acceptance criteria:".to_string());
-            for criterion in criteria {
-                lines.push(format!("- {criterion}"));
+            .filter(|g| !g.is_empty())
+        {
+            let mut lines = vec![
+                "<active_goal>".to_string(),
+                format!("Goal: {goal}"),
+                format!("Max continuation rounds: {}", cfg.max_rounds),
+            ];
+            let criteria: Vec<&str> = cfg
+                .success_criteria
+                .iter()
+                .map(|c| c.trim())
+                .filter(|c| !c.is_empty())
+                .collect();
+            if !criteria.is_empty() {
+                lines.push("Acceptance criteria:".to_string());
+                for criterion in criteria {
+                    lines.push(format!("- {criterion}"));
+                }
             }
+            lines.push(format!(
+                "Verify every criterion with observed command/test evidence before finishing. Once satisfied, call `{complete_call}`."
+            ));
+            lines.push("</active_goal>".to_string());
+            return Some(lines.join("\n"));
         }
-        lines.push(format!(
-            "Verify every criterion with observed command/test evidence before finishing. Once satisfied, call `{complete_call}`."
-        ));
-        lines.push("</active_goal>".to_string());
-        Some(lines.join("\n"))
+
+        if cfg.self_goal_prompt {
+            let set_call = format_goal_set_call(cfg);
+            let mut lines = vec![
+                "<self_goal_protocol>".to_string(),
+                "- For trivial single-step lookups or plain conversational Q&A, do NOT set a goal — answer directly.".to_string(),
+                format!("- For any multi-step engineering, coding, debugging, build/test, or optimization task, set a concrete goal on your first step via `{set_call}` with observable acceptance criteria."),
+                format!("- Once every criterion is verified by real observed command/test output, call `{complete_call}` citing your evidence to exit goal mode."),
+            ];
+            if cfg.goal_gated_audit {
+                lines.push("- Exiting goal mode via `complete` automatically triggers an independent read-only completion audit; if gaps are found, the goal is re-opened so you can fix and re-verify them before finishing.".to_string());
+            }
+            lines.push("</self_goal_protocol>".to_string());
+            return Some(lines.join("\n"));
+        }
+
+        None
     }
 }
 
@@ -465,11 +565,7 @@ impl TurnGuard for GoalTurnGuard {
                     prompt.push_str(&format!("- {c}\n"));
                 }
             }
-            let complete_call = if cfg.ptc_mode {
-                "tools.goal(action=\"complete\", summary=\"...\")"
-            } else {
-                "goal(action=\"complete\", summary=\"...\")"
-            };
+            let complete_call = format_goal_complete_call(cfg);
             prompt.push_str(&format!(
                 "Continue working to verify all criteria with real command/test output, or call `{complete_call}` citing observed verification evidence if everything is already verified."
             ));
@@ -530,7 +626,7 @@ mod tests {
             max_rounds: 5,
             initial_goal: Some("Implement feature X".to_string()),
             success_criteria: vec!["Unit tests pass".to_string(), "Zero warnings".to_string()],
-            ptc_mode: false,
+            ..Default::default()
         });
         let tool = plugin.tool();
         let prompt = plugin.prompt_section();
@@ -582,7 +678,7 @@ mod tests {
             max_rounds: 2,
             initial_goal: Some("Hard optimization".to_string()),
             success_criteria: vec!["Benchmark < 10ms".to_string()],
-            ptc_mode: false,
+            ..Default::default()
         });
         let guard = plugin.turn_guard();
         let ctx = make_ctx(dir.path(), "goal-max-rounds");
@@ -609,7 +705,7 @@ mod tests {
             max_rounds: 3,
             initial_goal: Some("Verify output".to_string()),
             success_criteria: vec!["Call goal complete".to_string()],
-            ptc_mode: false,
+            ..Default::default()
         });
 
         let mut reg = PluginRegistry::new();

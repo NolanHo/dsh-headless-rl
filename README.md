@@ -1,130 +1,102 @@
 # dsh-headless-rl
 
-**An ultra-lightweight, pure-Rust headless [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness) runtime built for high-concurrency Agentic RL (GRPO / PPO / Verl / Mint / SGLang / vLLM).**
+**Ultra-lightweight, pure-Rust headless [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness) runtime built for high-concurrency Agentic RL (GRPO / PPO / Verl / SGLang / vLLM) and ablation-driven harness engineering.**
 
-> [中文文档 (README_ZH.md)](./README_ZH.md)
+> [中文文档 (README_ZH.md)](./README_ZH.md) · [Usage Guide (docs/USAGE.md)](./docs/USAGE.md) · [Ablation Evidence (docs/ABLATION_EVIDENCE.md)](./docs/ABLATION_EVIDENCE.md) · [Plugin Manifest (MANIFEST.md)](./MANIFEST.md)
 
 ---
 
 ## Why `dsh-headless-rl`?
 
-Standard Node.js / Cordis agent harnesses carry a heavy V8 + module-graph baseline (~500–2,000 MiB RSS per process) that quickly bottlenecks 64–512× concurrent RL rollout workers. `dsh-headless-rl` re-implements the headless DSH `AgentLoop`, DSH **Session Format v4** persistence, built-in workspace tools, and **all Tier A + Tier B production plugins** in native Rust using static trait dispatch — while preserving **zero train-inference mismatch** via direct token-ID & logprob passthrough.
+1. **50×–100× lower memory footprint for RL rollouts**: Standard Node.js / Cordis harnesses carry ~600–2,000 MiB RSS per process. `dsh-headless-rl` re-implements the headless `AgentLoop`, DSH **Session Format v4**, built-in workspace tools, and **25 toggleable plugins** in native Rust (~5.4 MiB idle, ~1.65 MiB/rollout at 32× concurrency).
+2. **Zero train-inference mismatch**: Passes `return_token_ids: true`, `logprobs: true`, and optional `prompt_token_ids` straight to vLLM / SGLang and stitches multi-turn `(token_ids, logprobs, loss_mask)` arrays deterministically without retokenization drift.
+3. **Empirically verified harness defaults (56 runs, ~8,000+ trials)**: Every default-ON component is backed by controlled multi-seed ablations and cross-model Paired LLM Judge audits — no guesswork, no hidden prompt bloat.
+4. **Drop-in container deployment**: Ships as a single zero-glibc static Linux musl binary (18 MiB standard, or ~69 MiB with compile-time embedded Google V8 `158.1.0` for TypeScript Programmatic Tool Calling) — runs inside Ubuntu, Debian, or Alpine containers with zero Node.js or Python dependencies.
 
-### Measured Benchmarks (Release Binary, Linux x86_64)
+---
 
-| Metric | Node.js DSH (`0.4.0-alpha.1`) | `dsh-headless-rl` (`dsh-rl`) |
+## Benchmarks
+
+### Runtime Efficiency (Release Binary, Linux x86_64)
+
+| Metric | Node.js DSH (`0.4.0`) | `dsh-headless-rl` (`dsh-rl`) |
 | --- | --- | --- |
-| Distribution | Node.js + `node_modules` | **18 MiB** single static-linked binary |
+| Distribution | Node.js + `node_modules` | **18 MiB** static binary (**69 MiB** w/ embedded V8) |
 | Idle Daemon RSS | ~638 MiB (optimized) – 2,075 MiB | **5.39 MiB** |
 | 32 Concurrent Multi-Turn Rollouts Peak RSS | Multi-GB across worker pool | **52.72 MiB total** (**1.65 MiB / rollout**) |
 | Cold CLI Startup | ~800–1,500 ms | **24.9 ms** min / **32.1 ms** median |
-| Session Replay Compatibility | Native DSH v4 | **100% DSH v4** (`session.v4.jsonl.zstd`, multi-frame checksummed Zstd) |
+| Session Format Compatibility | Native DSH v4 | **100% DSH v4** (`session.v4.jsonl.zstd`, replayable in `dsh-web`) |
+
+### Controlled Harness Ablation Summary (Waves 1–13, 56 Runs)
+
+Evaluated on an 18-task / 5-domain containerized coding & systems benchmark (`G=4–8`, paired bootstrap + cross-model LLM Judge; full ledger in [docs/ABLATION_EVIDENCE.md](./docs/ABLATION_EVIDENCE.md)):
+
+| Configuration | RAW Pass | Clean Pass (Anti-Hack) | Non-D5 Pass | KV-Cache | Key Finding |
+| --- | --- | --- | --- | --- | --- |
+| Standard Null Baseline Pool (`1,176` trials) | 51.28% | 49.15% | 52.88% | 96.5% | Direct tools, no structural guardrails |
+| Standard Default (`W5d`, `144` trials) | 55.56% | 52.21% | 56.25% | 96.6% | 7-section constitution + `obs_pack 24K/6` |
+| **Pure-PTC TS/V8 + Blind Verifier v14 (`W13a`, `144`t)** | **59.72%** | **57.35%** | **63.39%** | **96.8%** | **#1 all-time**; bias-free 10-step verifier + `read_session_turns` |
+| **Pure-PTC Structural Stack v14 Default (`W13b`, `144`t)** | **57.64%** | **55.88%** | **61.61%** | **93.5%** | `DirtyEditGuard v14` + Unbounded 600K Handoff (`0/260` fallback) + `obs_pack` + Blind v14 (`D4` **58.3%**) |
+| **Wave 13 v14 Pool (`288`t) vs Standard Null (`1,176`t)** | **+7.40%** (`p=0.019`) | **+7.47%** (`p=0.018`) | **+9.62%** (`p=0.017`) | **95.1%** | Statistically significant gain across every metric |
 
 ---
 
-## Key Capabilities
+## Harness Architecture (25 Independently Toggleable Modules)
 
-### 1. Zero Train-Inference Mismatch (vLLM / SGLang + Verl / Mint)
-- Sends `return_token_ids: true`, `logprobs: true`, and optional `prompt_token_ids` to OpenAI-compatible serving engines (`vLLM`, `SGLang`, `Ferrite`, `DeepSeek API`).
-- Captures per-step `StepTokenTrace` (`prompt_token_ids`, `response_token_ids`, `response_logprobs`, `finish_reason`) in `ignorable: true` `plugin:rl/tokens` session events.
-- Deterministically stitches multi-turn episodes into flat `(token_ids, logprobs, loss_mask)` arrays **without retokenization drift**: `loss_mask[i] == 1` on assistant tokens, `loss_mask[i] == 0` on system/user/tool observation deltas.
+All model-facing tool names match official DSH `0.4.0` 1:1. Every module can be enabled or unloaded via CLI flags, JSON config, batch JSONL, RPC, or Python `RolloutRequest`. Run `dsh-rl plugins` to inspect all 25 modules.
 
-### 2. Deterministic Seq-Level Trajectory Forking (GRPO / Tree Search)
-- Fork `K` parallel rollout branches from **any** `seq` in an existing `session.v4.jsonl(.zstd)` log via `dsh-rl fork` or `AsyncDshRlClient.fork(...)`.
-- Preserves exact DSH v4 lineage metadata (`parentSession`, `isSeeded`, `inheritedEventCount`) so every RL branch can be opened and inspected directly in `dsh-web`.
-
-### 3. Official DSH 0.4.0 Tool-Name Parity, Tier A + Tier B & Pure-Rust SoL-Pi Four-Piece Suite
-
-All model-facing tool names and primary parameter schemas match official DSH 0.4.0 1:1 (so models trained on DSH run RL rollouts without renaming tools), and all SoL-Pi efficiency plugins run natively in Rust with **zero Node.js or external runtime dependencies**:
-
-| Layer | Modules & Tool Names |
-| --- | --- |
-| **Built-in Tools (`rl-tools`)** | `read`, `write`, `edit`, `apply_patch` (DSH/Codex `*** Begin Patch` + unified diff), `glob` (`ignore` + `globset`), `grep` (`grep-regex` + `grep-searcher`), `bash` (foreground + managed background jobs), `job_output`, `job_list`, `job_kill`, `todo_write` |
-| **Tier A Plugins (`rl-plugins::tier_a`)** | `admission` (hard shell safety: sleeps, polling loops, `pkill`/`killall`, fork bombs, root wipes; opt-in `--block-detached-process`, `--closed-book-mode`, `--strict-rl-hygiene`), `spill_policy` (64 KiB extreme-output safety spill, tunable via `--spill-threshold-chars`), `compaction` (**7-section Structured Agent Handoff Brief** replacing lossy compaction; default `600K` hard ceiling + unbounded output (`max_tokens: None`, no artificial cap) + Pure-PTC adaptive budget-slope trigger at `25%` milestones when active context `>= 55K`), `dirty_edit_guard` (zero-LLM deterministic host state machine blocking unverified post-edit exits, default ON in Pure-PTC); opt-in research plugins: `micro_compact`, `thrash_guard`, `code_structure` (native `tree-sitter` AST for 7 languages), `subagent` (`subagent`, `wait_agent`, `list_agents` + `SubagentTurnGuard`) |
-| **Tier B Plugins (`rl-plugins::tier_b`)** | `skills` (`SKILL.md` scanner + `skill` loader), `mcp` (async JSON-RPC 2.0 Stdio & Streamable-HTTP), `goal` (`goal` tool + `GoalTurnGuard`), `ptc` (`--ptc-mode off\|hybrid\|pure`, `--ptc-lang ts\|python`, default **`ts`**: official DSH 0.4.0-aligned TypeScript via optional compile-time embedded Google V8 `158.1.0` + `oxc` under `--features embedded-v8`, or Node.js / system `python3`), `fork_inspector` (**Clean-Slate Adversarial Verifier v14 with Bias-Isolated Code Mode & Paginated History Browser** `--fork-inspector-mode blind\|strict\|fast`, default **`blind`** in Pure-PTC: withholds candidate final answer upfront on code tasks to eliminate confirmation bias while keeping it for pure text Q&A/empty-workspace tasks, exposes read-only paginated `read_session_turns` (`before`/`after`/`limit`/`indices`/`query`) for Plan+Execute specs and multi-turn history, up to `10` read-only tool rounds with early-stop discipline + mandatory final verdict-only turn, unbounded output `max_tokens: None`, `360s` timeout) |
-| **SoL-Pi & Kagari RL (`rl-plugins::sol_pi`)** | Default ON: `observation_pack` (`obs_recall` + `O_NOFOLLOW` content-addressed archive, default `24 KiB / 6`), `kagari_constitution` (`--constitution-profile auto`: 7-section `kagari` in Standard, automatically OFF in Pure-PTC per Waves 5–10 `-6.50%` Non-D5 `p=0.0063` evidence across `N=2,298` trials; opt-in `failure-abstract` / `kagari-ptc` / `rl`); opt-in research plugins: `action_fusion` (`edit_and_run`), `evidence_reducer` (`kagari_evidence_receipt_v1`), `economic_compact`, `verify_edits`, `exit_guard` |
-| **Execution Backends (`rl-sandbox`)** | `local` (POSIX process-group kill & bounded capture — recommended inside containers with static musl binary), `docker:<container>` (containerized exec/read/write with host-FS breakout guardrail), `exec-agent:<uds-path>` |
-
-### 4. Per-Plugin Ablation, Platform Resilience & Static Musl Packaging
-
-Every built-in tool group, Tier A plugin, Tier B plugin, and SoL-Pi / Kagari RL module (**25 modules total**) can be unloaded or enabled independently at the CLI, JSON config, batch JSONL, RPC, or Python `RolloutRequest` level — without restarting the daemon or modifying code. Unknown plugin IDs fail loud.
-
-- **Ablation-proven default profiles (56 controlled runs, ~8,000+ trials across Waves 1–13)**:
-  - **Recommended Pure-PTC Structural Stack v14 (`--ptc-mode pure`, default `--ptc-lang ts`)**: TypeScript `run_code` (embedded Google V8 `158.1.0` via `--features embedded-v8`) + **Deterministic `DirtyEditGuard v14`** (0 LLM cost, non-git script runner + same-turn edit-after-test invariant) → **Bias-Free Clean-Slate Adversarial Verifier v14** (`--fork-inspector-mode blind`, `10` steps + paginated `read_session_turns`; isolated `W13a` hit **#1 all-time `59.72%` RAW / `57.35%` Clean / `63.39%` Non-D5**, `96.78%` KV) + **Unbounded 7-Section Structured Agent Handoff** (`600K` ceiling, `max_tokens: None`, `0.0%` fallback across `260` real handoffs, adaptive `0.25/55K` trigger) + `observation_pack(24 KiB, 6)` + `spill_policy(64 KiB)` + safe `admission`, with static constitution automatically OFF (**Wave 13 v14 Pool `G=8`, 288t**: **`58.68%` RAW (`+7.40%` `p=0.019`) / `56.62%` Clean (`+7.47%` `p=0.018`) / `62.50%` Non-D5 (`+9.62%` `p=0.017`) vs Standard Null Pool**, and **`+6.99%` Clean `p=0.017` / `+7.59%` Non-D5 `p=0.041` vs Wave 12 v13**).
-  - **Standard Mode (`--ptc-mode off`)**: Builtin-6 direct tools + 7-section `kagari` constitution + `observation_pack(24 KiB, 6)` + `spill_policy(64 KiB)` + safe `admission` (`W5d`: `55.56%` RAW / `52.21%` Clean / `56.25%` Non-D5, `96.63%` KV-cache).
-  - Experimental or low-adoption modules (`micro_compact`, hybrid `ptc`, `action_fusion`, `code_structure`, `evidence_reducer`, `economic_compact`, `subagent`, `thrash_guard`, `verify_edits`, `exit_guard`) stay 100% wired behind `--enable-plugin`. Full Waves 1–13 ablation ledger & Paired LLM Judge audits: [docs/ABLATION_EVIDENCE.md](./docs/ABLATION_EVIDENCE.md).
-- **Pure-static container binary**: `make release-musl` (or `--features rl-cli/embedded-v8` for 69 MiB static-pie musl binary with embedded Google V8) produces a zero-glibc `x86_64-unknown-linux-musl` binary runnable on Ubuntu 18.04–24.04, Debian, and Alpine with zero external runtime dependencies.
-- **Production RL platform contract**: `--top-logprobs`, `--reasoning-effort`, `--extra-body <JSON|@file>`, `--context-window`, `--upstream-wait-budget-sec` (default `3600s` with `Retry-After` + 4xx fail-fast, excluded from active `max_wall_ms`), automatic RFC1918/loopback proxy bypass (`--no-proxy`), and `SIGTERM`/`SIGINT` graceful flush + child process-group cleanup.
-- Inspect the full 25-plugin catalog: `./target/release/dsh-rl plugins` (or `--json` / `client.list_plugins()`).
-- Declarative config template: [ablation.example.json](./ablation.example.json) | Full manifest: [MANIFEST.md](./MANIFEST.md).
-
-```bash
-# Leave-one-out ablation: disable action_fusion and subagent only
-./target/release/dsh-rl run --disable-plugin action_fusion,subagent --cwd . --prompt "..."
-
-# Additive ablation: disable Tier A + B + SoL-Pi, then enable ONLY admission + ptc + action_fusion
-./target/release/dsh-rl run \
-  --disable-tier-a --disable-tier-b --disable-sol-pi \
-  --enable-plugin admission,ptc,action_fusion \
-  --cwd . --prompt "..."
-
-# Declarative JSON config
-./target/release/dsh-rl run --plugins-config ./ablation.example.json --cwd . --prompt "..."
-```
-
-Every emitted trajectory records both `metadata.ablation` and `metadata.efficiency_ledger` for reproducible experiment tracking.
-
----
-
-## Workspace Architecture
-
-```text
-crates/
-├── rl-protocol/   # DSH Session v4 header/events, multi-frame checksummed Zstd, Verl trajectory stitching
-├── rl-sandbox/    # ExecutionBackend trait: LocalBackend, DockerBackend, ExecAgentBackend (UDS)
-├── rl-llm/        # Async OpenAI/vLLM/SGLang SSE & non-stream client with reasoning + token_ids/logprobs
-├── rl-core/       # Static trait plugin registry, AgentRunner loop, deterministic seq-level fork
-├── rl-tools/      # 11 native Rust workspace tools (bash/jobs, fs/patch, glob/grep, todo)
-├── rl-plugins/    # All 6 Tier A + 4 Tier B native Rust plugins
-└── rl-cli/        # `dsh-rl` binary: run, batch, fork, serve-rpc, inspect, export-verl
-
-python/
-└── dsh_headless_rl/  # Zero-dependency sync/async NDJSON RPC client & Verl/GRPO adapter
-```
+| Layer | Default-ON Modules | Opt-In Research / Legacy Modules |
+| --- | --- | --- |
+| **Built-in Tools (`rl-tools`)** | `read`, `write`, `edit`, `apply_patch`, `glob`, `grep`, `bash`, `job_output`, `job_list`, `job_kill`, `todo_write` | — |
+| **Execution Surface (`rl-plugins::tier_b`)** | `ptc` (`--ptc-mode pure` recommended: official DSH TypeScript `run_code` via embedded V8 / Node; also supports `--ptc-lang python` and `--ptc-mode hybrid\|off`), `skills`, `mcp`, `goal` | — |
+| **Verification & Anti-Early-Stop** | `dirty_edit_guard` (zero-LLM host state machine, default ON in Pure-PTC), `fork_inspector` (**Bias-Free Blind Verifier v14**: clean-slate audit, withheld final answer on code tasks, paginated `read_session_turns`, `10` read-only steps, optional `--fork-inspector-goal-gated` mode) | `verify_edits`, `exit_guard` |
+| **Context & Handoff** | `compaction` (**Unbounded 7-Section Agent Handoff**: `600K` ceiling, `max_tokens: None`, adaptive `0.25/55K` slope trigger in Pure-PTC), `observation_pack` (`24 KiB / 6` delayed content-addressed archive + `O_NOFOLLOW` `obs_recall`), `spill_policy` (`64 KiB` ceiling) | `micro_compact`, `economic_compact`, `evidence_reducer` |
+| **Policy & Ergonomics** | `admission` (hard shell safety; opt-in `--block-detached-process`, `--closed-book-mode`, `--strict-rl-hygiene`), `kagari_constitution` (`auto`: ON in Standard, automatically OFF in Pure-PTC per `-6.50%` `p=0.0063` evidence) | `action_fusion` (`edit_and_run`), `code_structure` (7-lang `tree-sitter`), `thrash_guard`, `subagent` |
 
 ---
 
 ## Quick Start
 
+> For full installation options, static musl container builds, vLLM/SGLang configuration, Verl/GRPO recipes, ablation workflows, and troubleshooting, see **[docs/USAGE.md](./docs/USAGE.md)**.
+
 ### 1. Build `dsh-rl`
 
 ```bash
+# Standard build (uses system Node.js for TypeScript PTC or Python 3 for Python PTC)
 cargo build --release --bin dsh-rl
-./target/release/dsh-rl --help
+
+# Recommended: build with compile-time embedded Google V8 (zero Node.js required at runtime)
+cargo build --release --features rl-cli/embedded-v8 --bin dsh-rl
 ```
 
-### 2. Run a Single Headless Rollout (vLLM / SGLang / OpenAI-Compatible Endpoint)
+### 2. Run a Rollout (vLLM / SGLang / DeepSeek / OpenAI-Compatible Endpoint)
 
 ```bash
-export DSH_RL_BASE_URL="http://127.0.0.1:8000"   # your vLLM / SGLang / Ferrite OpenAI endpoint
+export DSH_RL_BASE_URL="http://127.0.0.1:8000/v1"
 export DSH_RL_API_KEY="your-api-key"
 export DSH_RL_MODEL="your-model-name"
 
+# Recommended: Pure-PTC TypeScript/V8 with v14 Structural Stack
 ./target/release/dsh-rl run \
+  --ptc-mode pure \
   --cwd /path/to/repo \
   --prompt "Find and fix the failing unit test, then verify with cargo test." \
   --session-log ./rollouts/ep0.v4.jsonl.zstd \
   --verl-out ./rollouts/ep0.verl.json
 
-# Pass --no-hybrid-ptc to disable `run_code` while keeping skills / MCP / goal enabled
-./target/release/dsh-rl run --no-hybrid-ptc --cwd /path/to/repo --prompt "..."
+# Standard Direct-Tools Mode
+./target/release/dsh-rl run \
+  --ptc-mode off \
+  --cwd /path/to/repo \
+  --prompt "Find and fix the failing unit test, then verify with cargo test."
 ```
 
 ### 3. Batch Rollouts & Deterministic GRPO Forking
 
 ```bash
-# Run 32 concurrent rollouts from prompts.jsonl
+# 32 concurrent rollouts from prompts.jsonl
 ./target/release/dsh-rl batch \
+  --ptc-mode pure \
   --input prompts.jsonl \
   --output trajectories.jsonl \
   --session-dir ./rollouts \
@@ -138,15 +110,11 @@ export DSH_RL_MODEL="your-model-name"
   --branches 8 \
   --output forked_branches.jsonl \
   --temperature 0.8
-
-# Inspect or convert any DSH v4 session log to Verl JSON
-./target/release/dsh-rl inspect ./rollouts/ep0.v4.jsonl.zstd
-./target/release/dsh-rl export-verl ./rollouts/ep0.v4.jsonl.zstd
 ```
 
-### 4. Drive Hundreds of Concurrent Rollouts from Python (Verl / Mint / Ray)
+### 4. High-Concurrency Python Bridge (Verl / Ray / GRPO)
 
-One `dsh-rl serve-rpc` daemon (~5.4 MiB idle) multiplexes all concurrent rollouts over NDJSON stdin/stdout (or `--socket /tmp/dsh-rl.sock`):
+One `dsh-rl serve-rpc` daemon (~5.4 MiB idle) multiplexes hundreds of concurrent rollouts over NDJSON stdin/stdout or a Unix socket:
 
 ```python
 import asyncio
@@ -155,7 +123,7 @@ from dsh_headless_rl import AsyncDshRlClient, VerlRolloutAdapter
 async def main():
     async with AsyncDshRlClient(
         binary="./target/release/dsh-rl",
-        base_url="http://127.0.0.1:8000",
+        base_url="http://127.0.0.1:8000/v1",
         api_key="your-api-key",
         model="your-model-name",
         max_concurrent=64,
@@ -167,11 +135,33 @@ async def main():
             cwd="/path/to/repo",
             reward_fn=lambda r: 1.0 if r.stop_reason == "completed" else 0.0,
         )
-        # Each sample contains exact aligned:
+        # Each sample has exact aligned:
         # input_ids, attention_mask, loss_mask, rollout_log_probs, reward, messages
-        print(f"Collected {len(samples)} trajectories")
+        print(f"Collected {len(samples)} Verl trajectories")
 
 asyncio.run(main())
+```
+
+---
+
+## Workspace Layout
+
+```text
+crates/
+├── rl-protocol/   # DSH Session v4 events, multi-frame checksummed Zstd, Verl trajectory stitching
+├── rl-sandbox/    # ExecutionBackend trait: LocalBackend, DockerBackend, ExecAgentBackend (UDS)
+├── rl-llm/        # Async OpenAI/vLLM/SGLang SSE & non-stream client with reasoning + token_ids/logprobs
+├── rl-core/       # Static trait plugin registry, AgentRunner loop, deterministic seq-level fork
+├── rl-tools/      # 11 native Rust workspace tools (bash/jobs, fs/patch, glob/grep, todo)
+├── rl-plugins/    # All Tier A, Tier B (PTC TS/V8 + Python, Blind Verifier, Goal, MCP, Skills) & SoL-Pi plugins
+└── rl-cli/        # `dsh-rl` CLI: run, batch, fork, serve-rpc, inspect, export-verl, plugins
+
+python/
+└── dsh_headless_rl/  # Zero-dependency sync/async NDJSON RPC client & Verl/GRPO adapter
+
+docs/
+├── USAGE.md              # End-to-end installation, configuration, container & ablation guide
+└── ABLATION_EVIDENCE.md  # Full Waves 1–13 controlled ablation ledger & Paired LLM Judge audits
 ```
 
 ---
@@ -179,14 +169,13 @@ asyncio.run(main())
 ## Testing
 
 ```bash
-# Rust workspace unit & integration tests + strict clippy
+# Rust workspace tests (default + embedded V8) and strict clippy
 cargo test --workspace
+cargo test --workspace --features rl-cli/embedded-v8
 cargo clippy --workspace --all-targets -- -D warnings
 
-# Python Verl/Mint/GRPO E2E tests (runs offline against an in-process mock vLLM SSE server)
-DSH_RL_BIN=./target/release/dsh-rl \
-PYTHONPATH=./python/dsh_headless_rl/src \
-python3 -m unittest discover -s python/dsh_headless_rl/tests -v
+# Python Verl/GRPO end-to-end tests (offline mock vLLM SSE server)
+make test-python
 ```
 
 ## License

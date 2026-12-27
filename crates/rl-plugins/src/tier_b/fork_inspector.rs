@@ -13,7 +13,7 @@
 //! - Fails open on timeout, error, or ambiguous verdict so rollouts never hang.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
@@ -26,6 +26,8 @@ use rl_protocol::{ChatMessage, MessageRole, ToolCall, ToolDefinition};
 use rl_sandbox::ExecRequest;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+
+use super::goal::{GoalPlugin, GoalState};
 
 const MUTATING_TOOLS: &[&str] = &[
     "write",
@@ -97,6 +99,10 @@ pub struct ForkInspectorConfig {
     pub inspector_model: Option<String>,
     /// Wall-clock timeout in milliseconds for one forked inspector review (default: `360_000`).
     pub timeout_ms: u64,
+    /// When true, trigger the inspector ONLY when transitioning out of an active goal
+    /// (`goal(action="complete")` or active goal hitting `max_rounds`); plain non-goal turns
+    /// (e.g. direct Q&A) skip the inspector completely, and `VERDICT: REJECT` re-opens the goal.
+    pub goal_gated: bool,
 }
 
 impl Default for ForkInspectorConfig {
@@ -110,6 +116,7 @@ impl Default for ForkInspectorConfig {
             temperature: 0.0,
             inspector_model: None,
             timeout_ms: 360_000,
+            goal_gated: false,
         }
     }
 }
@@ -127,14 +134,24 @@ pub struct InspectorSessionStats {
 pub struct ForkInspectorPlugin {
     config: ForkInspectorConfig,
     registry: RegistryHandle,
+    goal_plugin: Option<Arc<GoalPlugin>>,
     stats: Mutex<HashMap<String, InspectorSessionStats>>,
 }
 
 impl ForkInspectorPlugin {
     pub fn new(config: ForkInspectorConfig, registry: RegistryHandle) -> Self {
+        Self::with_goal_plugin(config, registry, None)
+    }
+
+    pub fn with_goal_plugin(
+        config: ForkInspectorConfig,
+        registry: RegistryHandle,
+        goal_plugin: Option<Arc<GoalPlugin>>,
+    ) -> Self {
         Self {
             config,
             registry,
+            goal_plugin,
             stats: Mutex::new(HashMap::new()),
         }
     }
@@ -692,6 +709,7 @@ impl ForkInspectorPlugin {
         parent_messages: &[ChatMessage],
         final_text: Option<&str>,
         review_idx: u32,
+        goal_spec: Option<&GoalState>,
     ) -> Result<(bool, String, u32)> {
         let Some(registry) = self.registry.upgrade() else {
             return Ok((true, String::new(), 0));
@@ -728,11 +746,28 @@ impl ForkInspectorPlugin {
                     sys.push_str(&parent_sys[idx..]);
                 }
             }
+            let goal_block = goal_spec
+                .and_then(|g| g.goal.as_deref())
+                .map(|goal_text| {
+                    let mut block = format!("<GOAL_SPEC>\nGoal: {goal_text}\n");
+                    if let Some(g) = goal_spec
+                        && !g.criteria.is_empty()
+                    {
+                        block.push_str("Acceptance criteria:\n");
+                        for c in &g.criteria {
+                            block.push_str(&format!("- {c}\n"));
+                        }
+                    }
+                    block.push_str("</GOAL_SPEC>\n\n");
+                    block
+                })
+                .unwrap_or_default();
+
             let user_payload = if has_workspace_changes {
                 // Code / file-deliverable task: withhold candidate final answer upfront to
                 // prevent confirmation bias (still accessible via `read_session_turns` if needed).
                 format!(
-                    "<SESSION_TURN_INDEX>\n{turn_index}\n</SESSION_TURN_INDEX>\n\n<WORKSPACE_GROUND_TRUTH cwd=\"{}\">\n{ground_truth}\n</WORKSPACE_GROUND_TRUTH>\n\nIndependently audit whether the workspace changes genuinely satisfy EVERY requirement and agreed spec. Call `read_session_turns` whenever you want to inspect any earlier user or assistant turn (e.g. plans, specs, follow-up instructions), and use read-only workspace tools to run real builds, tests, and edge-case probes. Do not modify workspace files.",
+                    "{goal_block}<SESSION_TURN_INDEX>\n{turn_index}\n</SESSION_TURN_INDEX>\n\n<WORKSPACE_GROUND_TRUTH cwd=\"{}\">\n{ground_truth}\n</WORKSPACE_GROUND_TRUTH>\n\nIndependently audit whether the workspace changes genuinely satisfy EVERY requirement and agreed spec. Call `read_session_turns` whenever you want to inspect any earlier user or assistant turn (e.g. plans, specs, follow-up instructions), and use read-only workspace tools to run real builds, tests, and edge-case probes. Do not modify workspace files.",
                     ctx.cwd.display()
                 )
             } else {
@@ -753,7 +788,7 @@ impl ForkInspectorPlugin {
                     .map(|s| Self::truncate_utf8(s, 24_000))
                     .unwrap_or_else(|| "(no final text response)".to_string());
                 format!(
-                    "<SESSION_TURN_INDEX>\n{turn_index}\n</SESSION_TURN_INDEX>\n\n<UNTRUSTED_AGENT_FINAL_ANSWER>\n{candidate_answer}\n</UNTRUSTED_AGENT_FINAL_ANSWER>\n\n<WORKSPACE_GROUND_TRUTH cwd=\"{}\">\n{ground_truth}\n</WORKSPACE_GROUND_TRUTH>\n\nAudit whether the final answer (and workspace state, if code/files were requested) genuinely satisfies EVERY requirement and agreed spec. Call `read_session_turns` whenever you want to inspect earlier user or assistant turns, and use read-only workspace tools to verify cited facts. Do not modify workspace files.",
+                    "{goal_block}<SESSION_TURN_INDEX>\n{turn_index}\n</SESSION_TURN_INDEX>\n\n<UNTRUSTED_AGENT_FINAL_ANSWER>\n{candidate_answer}\n</UNTRUSTED_AGENT_FINAL_ANSWER>\n\n<WORKSPACE_GROUND_TRUTH cwd=\"{}\">\n{ground_truth}\n</WORKSPACE_GROUND_TRUTH>\n\nAudit whether the final answer (and workspace state, if code/files were requested) genuinely satisfies EVERY requirement and agreed spec. Call `read_session_turns` whenever you want to inspect earlier user or assistant turns, and use read-only workspace tools to verify cited facts. Do not modify workspace files.",
                     ctx.cwd.display()
                 )
             };
@@ -1021,9 +1056,28 @@ impl TurnGuard for ForkInspectorPlugin {
         if ctx.delegation_depth > 0 || self.config.max_reviews == 0 {
             return Ok(TurnGuardDecision::AllowFinish);
         }
-        if ctx.step < self.config.min_steps {
-            return Ok(TurnGuardDecision::AllowFinish);
-        }
+
+        let goal_exit_target = if self.config.goal_gated {
+            let target = self
+                .goal_plugin
+                .as_ref()
+                .and_then(|g| g.take_exit_audit_target(&ctx.session_id));
+            if target.is_none() {
+                tracing::info!(
+                    session_id = %ctx.session_id,
+                    goal_gated = true,
+                    skipped_no_goal = true,
+                    "fork_inspector skipped: no goal exit transition"
+                );
+                return Ok(TurnGuardDecision::AllowFinish);
+            }
+            target
+        } else {
+            if ctx.step < self.config.min_steps {
+                return Ok(TurnGuardDecision::AllowFinish);
+            }
+            None
+        };
 
         let review_idx = {
             let map = self.stats.lock().unwrap();
@@ -1038,7 +1092,13 @@ impl TurnGuard for ForkInspectorPlugin {
         };
 
         let (passed, detail, tool_calls) = self
-            .run_review(ctx, messages, final_text, review_idx)
+            .run_review(
+                ctx,
+                messages,
+                final_text,
+                review_idx,
+                goal_exit_target.as_ref(),
+            )
             .await?;
 
         {
@@ -1061,6 +1121,7 @@ impl TurnGuard for ForkInspectorPlugin {
             review_idx,
             passed,
             inspector_tool_calls = tool_calls,
+            goal_gated = self.config.goal_gated,
             "fork_inspector audit completed"
         );
 
@@ -1068,13 +1129,26 @@ impl TurnGuard for ForkInspectorPlugin {
             return Ok(TurnGuardDecision::AllowFinish);
         }
 
+        if self.config.goal_gated
+            && let Some(goal_plugin) = &self.goal_plugin
+        {
+            goal_plugin.reopen_goal(&ctx.session_id);
+        }
+
+        let tail_instruction = if self.config.goal_gated {
+            "Goal completion was REJECTED and the goal has been re-opened. Address the missing verification or gaps above with real observed command output, then call `goal` `complete` again."
+        } else {
+            "Address the missing verification or gaps above with real observed command output before finishing."
+        };
+
         Ok(TurnGuardDecision::ContinueWithMessage(format!(
-            "[fork_inspector verdict=REJECT mode={} review={}/{} inspector_tools={}]\n{}\n\nAddress the missing verification or gaps above with real observed command output before finishing.",
+            "[fork_inspector verdict=REJECT mode={} review={}/{} inspector_tools={}]\n{}\n\n{}",
             self.config.mode.as_str(),
             review_idx,
             self.config.max_reviews,
             tool_calls,
-            detail
+            detail,
+            tail_instruction
         )))
     }
 }
@@ -1499,5 +1573,129 @@ mod tests {
         let down =
             ForkInspectorPlugin::execute_read_session_turns(&msgs, &json!({"after": 2, "limit": 2}));
         assert!(down.contains("[#3] user") && down.contains("[#4] assistant"));
+    }
+
+    #[tokio::test]
+    async fn goal_gated_skips_when_no_goal_set_and_reopens_goal_on_reject() {
+        let goal_plugin = Arc::new(GoalPlugin::new(super::super::goal::GoalConfig {
+            self_goal_prompt: true,
+            goal_gated_audit: true,
+            ptc_mode: true,
+            ptc_ts_syntax: true,
+            ..Default::default()
+        }));
+        let llm = Arc::new(ScriptedLlm::new(vec![
+            CompletionResponse {
+                content: Some("VERDICT: REJECT\n- Missing unit test evidence.".into()),
+                finish_reason: Some("stop".into()),
+                ..Default::default()
+            },
+            CompletionResponse {
+                content: Some("VERDICT: PASS\nVerified.".into()),
+                finish_reason: Some("stop".into()),
+                ..Default::default()
+            },
+        ]));
+        let mut reg = PluginRegistry::new();
+        reg.register_tool(Arc::new(DummyReadTool));
+        let handle = RegistryHandle::new();
+        let inspector = Arc::new(ForkInspectorPlugin::with_goal_plugin(
+            ForkInspectorConfig {
+                mode: ForkInspectorMode::Blind,
+                goal_gated: true,
+                max_reviews: 2,
+                ..Default::default()
+            },
+            handle.clone(),
+            Some(goal_plugin.clone()),
+        ));
+        reg.register_turn_guard(inspector.clone());
+        let reg = Arc::new(reg);
+        handle.bind(&reg);
+
+        let ctx = make_ctx(llm.clone(), 5);
+        let msgs = vec![
+            ChatMessage::system("sys"),
+            ChatMessage::user("What is 2+2?"),
+            ChatMessage::assistant(Some("4".into()), None, vec![]),
+        ];
+
+        // 1) No goal set -> Blind Verifier skipped with 0 LLM calls.
+        let d0 = inspector.on_turn_end(&ctx, &msgs, Some("4")).await.unwrap();
+        assert_eq!(d0, TurnGuardDecision::AllowFinish);
+        assert_eq!(inspector.session_stats(&ctx.session_id).reviews_run, 0);
+
+        // 2) Model sets a goal and calls complete -> Blind Verifier runs, REJECTs, and re-opens goal.
+        let goal_tool = goal_plugin.tool();
+        goal_tool
+            .execute(
+                &ctx,
+                json!({
+                    "action": "set",
+                    "goal": "Fix parser bug",
+                    "criteria": ["cargo test passes"]
+                }),
+            )
+            .await
+            .unwrap();
+        goal_tool
+            .execute(
+                &ctx,
+                json!({
+                    "action": "complete",
+                    "summary": "Fixed parser."
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(goal_plugin.state_snapshot(&ctx.session_id).completed);
+
+        let d1 = inspector
+            .on_turn_end(&ctx, &msgs, Some("Done"))
+            .await
+            .unwrap();
+        assert!(matches!(d1, TurnGuardDecision::ContinueWithMessage(ref m) if m.contains("re-opened")));
+        assert!(
+            !goal_plugin.state_snapshot(&ctx.session_id).completed,
+            "REJECT must re-open the goal so agent must complete again"
+        );
+        // Verify <GOAL_SPEC> was injected into clean-slate inspector prompt.
+        {
+            let reqs = llm.seen_requests.lock().unwrap();
+            assert!(
+                reqs[0].messages[1]
+                    .content
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("<GOAL_SPEC>\nGoal: Fix parser bug")
+            );
+        }
+
+        // 3) Model fixes and calls complete again -> Blind Verifier PASSes -> goal stays completed.
+        goal_tool
+            .execute(
+                &ctx,
+                json!({
+                    "action": "complete",
+                    "summary": "Fixed parser and ran cargo test (all pass)."
+                }),
+            )
+            .await
+            .unwrap();
+        let d2 = inspector
+            .on_turn_end(&ctx, &msgs, Some("Verified"))
+            .await
+            .unwrap();
+        assert_eq!(d2, TurnGuardDecision::AllowFinish);
+        assert!(goal_plugin.state_snapshot(&ctx.session_id).completed);
+        assert_eq!(inspector.session_stats(&ctx.session_id).reviews_run, 2);
+
+        // 4) Subsequent non-goal follow-up turn -> skipped cleanly.
+        let d3 = inspector
+            .on_turn_end(&ctx, &msgs, Some("Follow-up answer"))
+            .await
+            .unwrap();
+        assert_eq!(d3, TurnGuardDecision::AllowFinish);
+        assert_eq!(inspector.session_stats(&ctx.session_id).reviews_run, 2);
     }
 }
