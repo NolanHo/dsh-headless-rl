@@ -8,9 +8,159 @@ use rl_core::{Tool, ToolContext};
 use rl_protocol::{ToolDefinition, ToolResult};
 use serde_json::{Value, json};
 
+use crate::syntax_check;
+
 const DEFAULT_READ_MAX_LINES: usize = 500;
 const DEFAULT_READ_MAX_BYTES: usize = 64 * 1024;
 const BINARY_SNIFF_BYTES: usize = 8192;
+
+/// Deterministic 2-hex-char content anchor hash over trimmed line text (OMP hashline format).
+pub fn line_hash(line: &str) -> String {
+    let mut h: u32 = 0x811c_9dc5;
+    for b in line.trim().as_bytes() {
+        h ^= u32::from(*b);
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    let folded = ((h >> 24) ^ (h >> 16) ^ (h >> 8) ^ h) as u8;
+    format!("{folded:02x}")
+}
+
+fn parse_anchor(raw: &str) -> Result<(usize, String)> {
+    let trimmed = raw.trim().trim_end_matches('|').trim();
+    let Some((line_part, hash_part)) = trimmed.split_once(':') else {
+        bail!("Invalid anchor {raw:?}: expected `<line>:<2-hex-hash>` (e.g. `12:a3`).");
+    };
+    let line_no: usize = line_part
+        .trim()
+        .parse()
+        .map_err(|_| anyhow::anyhow!("Invalid line number in anchor {raw:?}."))?;
+    if line_no == 0 {
+        bail!("Anchor line number must be >= 1 in {raw:?}.");
+    }
+    let hash = hash_part.trim().to_ascii_lowercase();
+    if hash.len() != 2 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("Invalid 2-hex-char hash in anchor {raw:?}.");
+    }
+    Ok((line_no, hash))
+}
+
+fn format_anchor_window(lines: &[String], center: usize) -> String {
+    if lines.is_empty() {
+        return "(file is empty)".to_string();
+    }
+    let start = center.saturating_sub(2).max(1);
+    let end = (center + 2).min(lines.len());
+    let mut out = String::new();
+    for ln in start..=end {
+        let text = &lines[ln - 1];
+        out.push_str(&format!("{ln}:{}| {text}\n", line_hash(text)));
+    }
+    out
+}
+
+/// Safe 3-tier unique fuzzy replacement when exact `old_string` has 0 matches:
+/// Tier 2: line-trimmed right-whitespace equality (strict unique match `count == 1`).
+/// Tier 3: common-indent-normalized equality (strict unique match `count == 1`),
+/// re-indenting `new_str` to match the target window's base leading indentation.
+fn try_safe_fuzzy_replace(content: &str, old_str: &str, new_str: &str) -> Option<(String, &'static str)> {
+    let (content_lines, content_trailing_nl) = split_lines_preserve_meta(content);
+    let (old_lines, _) = split_lines_preserve_meta(old_str);
+    let (new_lines, _) = split_lines_preserve_meta(new_str);
+    if old_lines.is_empty() || old_lines.len() > content_lines.len() {
+        return None;
+    }
+    let win_len = old_lines.len();
+    let max_start = content_lines.len() - win_len;
+
+    // Tier 2: line-trimmed (ignore trailing whitespace per line)
+    let mut trimmed_hits = Vec::new();
+    for pos in 0..=max_start {
+        let ok = old_lines
+            .iter()
+            .enumerate()
+            .all(|(i, o)| content_lines[pos + i].trim_end() == o.trim_end());
+        if ok {
+            trimmed_hits.push(pos);
+        }
+    }
+    if trimmed_hits.len() == 1 {
+        let pos = trimmed_hits[0];
+        let mut out = Vec::with_capacity(content_lines.len() - win_len + new_lines.len());
+        out.extend_from_slice(&content_lines[..pos]);
+        out.extend(new_lines);
+        out.extend_from_slice(&content_lines[pos + win_len..]);
+        let mut rendered = out.join("\n");
+        if content_trailing_nl && !rendered.is_empty() {
+            rendered.push('\n');
+        }
+        return Some((rendered, "line-trimmed"));
+    }
+
+    // Tier 3: indentation-flexible (strip minimum common leading whitespace on non-empty lines)
+    let min_indent = |slice: &[String]| -> usize {
+        slice
+            .iter()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| l.bytes().take_while(|&b| b == b' ' || b == b'\t').count())
+            .min()
+            .unwrap_or(0)
+    };
+    let old_base = min_indent(&old_lines);
+    let old_norm: Vec<&str> = old_lines
+        .iter()
+        .map(|l| {
+            let cut = old_base.min(l.len());
+            l[cut..].trim_end()
+        })
+        .collect();
+    // Require at least one non-empty line to avoid ambiguous whitespace-only matches.
+    if old_norm.iter().all(|l| l.is_empty()) {
+        return None;
+    }
+
+    let mut indent_hits = Vec::new();
+    for pos in 0..=max_start {
+        let window = &content_lines[pos..pos + win_len];
+        let win_base = min_indent(window);
+        let ok = window.iter().enumerate().all(|(i, l)| {
+            let cut = win_base.min(l.len());
+            l[cut..].trim_end() == old_norm[i]
+        });
+        if ok {
+            indent_hits.push((pos, win_base));
+        }
+    }
+    if indent_hits.len() == 1 {
+        let (pos, win_base) = indent_hits[0];
+        let target_prefix: String = content_lines[pos..pos + win_len]
+            .iter()
+            .find(|l| !l.trim().is_empty())
+            .map(|l| l[..win_base.min(l.len())].to_string())
+            .unwrap_or_default();
+        let reindented_new: Vec<String> = new_lines
+            .iter()
+            .map(|l| {
+                if l.trim().is_empty() {
+                    String::new()
+                } else {
+                    let cut = old_base.min(l.bytes().take_while(|&b| b == b' ' || b == b'\t').count());
+                    format!("{target_prefix}{}", &l[cut..])
+                }
+            })
+            .collect();
+        let mut out = Vec::with_capacity(content_lines.len() - win_len + reindented_new.len());
+        out.extend_from_slice(&content_lines[..pos]);
+        out.extend(reindented_new);
+        out.extend_from_slice(&content_lines[pos + win_len..]);
+        let mut rendered = out.join("\n");
+        if content_trailing_nl && !rendered.is_empty() {
+            rendered.push('\n');
+        }
+        return Some((rendered, "indent-normalized"));
+    }
+
+    None
+}
 
 /// Resolve a relative or absolute path against `cwd`, normalizing `.` and `..` components
 /// lexically without requiring the target path to already exist on disk.
@@ -64,16 +214,23 @@ fn tool_error(name: &str, msg: impl Into<String>) -> ToolResult {
     }
 }
 
-/// Read a UTF-8 text file with optional line range, line-number prefixes, and size caps.
+/// Read a UTF-8 text file with optional line range, line-number (or hashline) prefixes, and size caps.
 #[derive(Debug, Clone, Default)]
-pub struct FsReadTool;
+pub struct FsReadTool {
+    pub hashline: bool,
+}
 
 #[async_trait]
 impl Tool for FsReadTool {
     fn definition(&self) -> ToolDefinition {
+        let desc = if self.hashline {
+            "Read a UTF-8 text file with `LINE:HASH|` content anchors (e.g. `12:a3| code`) for safe anchor-based editing with `edit`. Caps output to 500 lines or 64 KiB by default."
+        } else {
+            "Read a UTF-8 text file with 1-indexed line numbers and total line count. Caps output to 500 lines or 64 KiB by default."
+        };
         ToolDefinition {
             name: "read".to_string(),
-            description: "Read a UTF-8 text file with 1-indexed line numbers and total line count. Caps output to 500 lines or 64 KiB by default.".to_string(),
+            description: desc.to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -216,7 +373,12 @@ impl Tool for FsReadTool {
         let mut truncated_by_bytes = false;
 
         for line_no in start_line..=capped_end {
-            let formatted = format!("{line_no}: {}\n", lines[line_no - 1]);
+            let formatted = if self.hashline {
+                let raw = lines[line_no - 1];
+                format!("{line_no}:{}| {raw}\n", line_hash(raw))
+            } else {
+                format!("{line_no}: {}\n", lines[line_no - 1])
+            };
             if !body.is_empty() && body.len() + formatted.len() > DEFAULT_READ_MAX_BYTES {
                 truncated_by_bytes = true;
                 break;
@@ -269,7 +431,9 @@ impl Tool for FsReadTool {
 
 /// Create or overwrite a UTF-8 file, creating missing parent directories automatically.
 #[derive(Debug, Clone, Default)]
-pub struct FsWriteTool;
+pub struct FsWriteTool {
+    pub syntax_check: bool,
+}
 
 #[async_trait]
 impl Tool for FsWriteTool {
@@ -317,13 +481,20 @@ impl Tool for FsWriteTool {
 
         let byte_count = content.len();
         let line_count = content.lines().count();
+        let mut msg = format!(
+            "Wrote {} ({} bytes, {} lines).",
+            raw_path, byte_count, line_count
+        );
+        if self.syntax_check
+            && let Some(diag) = syntax_check::check_syntax(&resolved, content)
+        {
+            msg.push('\n');
+            msg.push_str(&diag);
+        }
         Ok(ToolResult {
             call_id: String::new(),
             name: "write".to_string(),
-            content: format!(
-                "Wrote {} ({} bytes, {} lines).",
-                raw_path, byte_count, line_count
-            ),
+            content: msg,
             is_error: false,
             metadata: Some(json!({
                 "path": resolved.to_string_lossy(),
@@ -334,13 +505,53 @@ impl Tool for FsWriteTool {
     }
 }
 
-/// Exact string replacement tool with unambiguous-match enforcement.
+/// String replacement tool with optional safe 3-tier fuzzy fallback, hashline anchors, and syntax diagnostics.
 #[derive(Debug, Clone, Default)]
-pub struct FsEditTool;
+pub struct FsEditTool {
+    pub fuzzy: bool,
+    pub syntax_check: bool,
+    pub hashline: bool,
+}
 
 #[async_trait]
 impl Tool for FsEditTool {
     fn definition(&self) -> ToolDefinition {
+        if self.hashline {
+            return ToolDefinition {
+                name: "edit".to_string(),
+                description: "Edit a UTF-8 file using `start_anchor`/`end_anchor` (`LINE:HASH` from `read`, e.g. `start_anchor: \"12:a3\"`, `end_anchor: \"15:f1\"`) to replace an exact verified line range with `new_string`, OR fallback to exact `old_string`/`new_string` replacement. Stale anchors fail safely before modifying the file.".to_string(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "file_path": {
+                            "type": "string",
+                            "description": "Path to file to edit."
+                        },
+                        "start_anchor": {
+                            "type": "string",
+                            "description": "Verified start anchor `LINE:HASH` from `read` (e.g. `12:a3`) for range replacement."
+                        },
+                        "end_anchor": {
+                            "type": "string",
+                            "description": "Optional inclusive end anchor `LINE:HASH` (defaults to `start_anchor` for single-line replacement)."
+                        },
+                        "old_string": {
+                            "type": "string",
+                            "description": "Optional exact existing text to replace (used when `start_anchor` is omitted)."
+                        },
+                        "new_string": {
+                            "type": "string",
+                            "description": "Replacement text (without `LINE:HASH|` prefixes)."
+                        },
+                        "replace_all": {
+                            "type": "boolean",
+                            "description": "Replace every occurrence of `old_string` when true (default false)."
+                        }
+                    },
+                    "required": ["file_path", "new_string"]
+                }),
+            };
+        }
         ToolDefinition {
             name: "edit".to_string(),
             description: "Perform exact string replacement in a UTF-8 file. Fails with diagnostics if `old_string` matches 0 times or more than once (unless `replace_all: true`).".to_string(),
@@ -380,16 +591,6 @@ impl Tool for FsEditTool {
                 "Missing required string parameter `file_path`.",
             ));
         };
-        let Some(old_str) = args
-            .get("old_string")
-            .or_else(|| args.get("old_str"))
-            .and_then(|v| v.as_str())
-        else {
-            return Ok(tool_error(
-                "edit",
-                "Missing required string parameter `old_string`.",
-            ));
-        };
         let Some(new_str) = args
             .get("new_string")
             .or_else(|| args.get("new_str"))
@@ -400,17 +601,6 @@ impl Tool for FsEditTool {
                 "Missing required string parameter `new_string`.",
             ));
         };
-        let replace_all = args
-            .get("replace_all")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-
-        if old_str.is_empty() {
-            return Ok(tool_error(
-                "edit",
-                "Parameter `old_string` must not be empty; use `write` to create or overwrite a file.",
-            ));
-        }
 
         let resolved = resolve_path(&ctx.cwd, raw_path);
         let bytes = match ctx.backend.read_file(&resolved).await {
@@ -432,18 +622,130 @@ impl Tool for FsEditTool {
             }
         };
 
+        // Hashline anchor range replacement path (when enabled & start_anchor provided).
+        if self.hashline
+            && let Some(start_raw) = args.get("start_anchor").and_then(|v| v.as_str())
+        {
+            let (start_line, start_hash) = match parse_anchor(start_raw) {
+                Ok(v) => v,
+                Err(e) => return Ok(tool_error("edit", e.to_string())),
+            };
+            let (end_line, end_hash) = match args.get("end_anchor").and_then(|v| v.as_str()) {
+                Some(end_raw) => match parse_anchor(end_raw) {
+                    Ok(v) => v,
+                    Err(e) => return Ok(tool_error("edit", e.to_string())),
+                },
+                None => (start_line, start_hash.clone()),
+            };
+            let (lines, trailing_nl) = split_lines_preserve_meta(&content);
+            if start_line > lines.len() || end_line > lines.len() || end_line < start_line {
+                return Ok(tool_error(
+                    "edit",
+                    format!(
+                        "Anchor range {start_line}..={end_line} out of bounds for {raw_path} ({} lines).\nCurrent lines near {start_line}:\n{}",
+                        lines.len(),
+                        format_anchor_window(&lines, start_line.min(lines.len().max(1)))
+                    ),
+                ));
+            }
+            let actual_start = line_hash(&lines[start_line - 1]);
+            if actual_start != start_hash {
+                return Ok(tool_error(
+                    "edit",
+                    format!(
+                        "Stale start_anchor `{start_raw}` in {raw_path}: line {start_line} now has hash `{actual_start}`. Re-read or use updated anchors:\n{}",
+                        format_anchor_window(&lines, start_line)
+                    ),
+                ));
+            }
+            let actual_end = line_hash(&lines[end_line - 1]);
+            if actual_end != end_hash {
+                return Ok(tool_error(
+                    "edit",
+                    format!(
+                        "Stale end_anchor `{end_line}:{end_hash}` in {raw_path}: line {end_line} now has hash `{actual_end}`. Re-read or use updated anchors:\n{}",
+                        format_anchor_window(&lines, end_line)
+                    ),
+                ));
+            }
+            let (replacement_lines, _) = if new_str.is_empty() {
+                (Vec::new(), false)
+            } else {
+                split_lines_preserve_meta(new_str)
+            };
+            let mut out_lines =
+                Vec::with_capacity(lines.len() - (end_line - start_line + 1) + replacement_lines.len());
+            out_lines.extend_from_slice(&lines[..start_line - 1]);
+            out_lines.extend(replacement_lines);
+            out_lines.extend_from_slice(&lines[end_line..]);
+            let mut updated = out_lines.join("\n");
+            if (trailing_nl || content.is_empty()) && !updated.is_empty() {
+                updated.push('\n');
+            }
+            ctx.backend.write_file(&resolved, updated.as_bytes()).await?;
+            let mut msg = format!(
+                "Edited {raw_path}: replaced lines {start_line}..={end_line} (now {} lines).\nUpdated anchors near line {start_line}:\n{}",
+                out_lines.len(),
+                format_anchor_window(&out_lines, start_line.min(out_lines.len().max(1)))
+            );
+            if self.syntax_check
+                && let Some(diag) = syntax_check::check_syntax(&resolved, &updated)
+            {
+                msg.push('\n');
+                msg.push_str(&diag);
+            }
+            return Ok(ToolResult {
+                call_id: String::new(),
+                name: "edit".to_string(),
+                content: msg,
+                is_error: false,
+                metadata: Some(json!({
+                    "path": resolved.to_string_lossy(),
+                    "replacements": 1,
+                    "mode": "hashline",
+                })),
+            });
+        }
+
+        let Some(old_str) = args
+            .get("old_string")
+            .or_else(|| args.get("old_str"))
+            .and_then(|v| v.as_str())
+        else {
+            return Ok(tool_error(
+                "edit",
+                "Missing required string parameter `old_string`.",
+            ));
+        };
+        let replace_all = args
+            .get("replace_all")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        if old_str.is_empty() {
+            return Ok(tool_error(
+                "edit",
+                "Parameter `old_string` must not be empty; use `write` to create or overwrite a file.",
+            ));
+        }
+
         let match_offsets: Vec<usize> = content.match_indices(old_str).map(|(i, _)| i).collect();
         let count = match_offsets.len();
 
-        if count == 0 {
-            return Ok(tool_error(
-                "edit",
-                format!(
-                    "`old_string` not found in {raw_path}. Re-read the file with `read` and verify exact whitespace, indentation, and line endings."
-                ),
-            ));
-        }
-        if count > 1 && !replace_all {
+        let (updated, replacements, fuzzy_tier) = if count == 0 {
+            if self.fuzzy && !replace_all
+                && let Some((fuzzy_updated, tier)) = try_safe_fuzzy_replace(&content, old_str, new_str)
+            {
+                (fuzzy_updated, 1, Some(tier))
+            } else {
+                return Ok(tool_error(
+                    "edit",
+                    format!(
+                        "`old_string` not found in {raw_path}. Re-read the file with `read` and verify exact whitespace, indentation, and line endings."
+                    ),
+                ));
+            }
+        } else if count > 1 && !replace_all {
             let match_lines: Vec<String> = match_offsets
                 .iter()
                 .take(10)
@@ -456,24 +758,36 @@ impl Tool for FsEditTool {
                     match_lines.join(", ")
                 ),
             ));
-        }
-
-        let (updated, replacements) = if replace_all {
-            (content.replace(old_str, new_str), count)
+        } else if replace_all {
+            (content.replace(old_str, new_str), count, None)
         } else {
-            (content.replacen(old_str, new_str, 1), 1)
+            (content.replacen(old_str, new_str, 1), 1, None)
         };
 
         ctx.backend.write_file(&resolved, updated.as_bytes()).await?;
 
+        let mut msg = match fuzzy_tier {
+            Some(tier) => format!(
+                "Edited {raw_path}: replaced {replacements} occurrence(s) [fuzzy: {tier}]."
+            ),
+            None => format!("Edited {raw_path}: replaced {replacements} occurrence(s)."),
+        };
+        if self.syntax_check
+            && let Some(diag) = syntax_check::check_syntax(&resolved, &updated)
+        {
+            msg.push('\n');
+            msg.push_str(&diag);
+        }
+
         Ok(ToolResult {
             call_id: String::new(),
             name: "edit".to_string(),
-            content: format!("Edited {raw_path}: replaced {replacements} occurrence(s)."),
+            content: msg,
             is_error: false,
             metadata: Some(json!({
                 "path": resolved.to_string_lossy(),
                 "replacements": replacements,
+                "fuzzy_tier": fuzzy_tier,
             })),
         })
     }
@@ -482,7 +796,9 @@ impl Tool for FsEditTool {
 /// Apply DSH/Codex patches (`*** Begin Patch` ... `*** End Patch`) or standard unified diffs
 /// supporting multi-file edits, creation, moves, and deletion with clear mismatch diagnostics.
 #[derive(Debug, Clone, Default)]
-pub struct ApplyPatchTool;
+pub struct ApplyPatchTool {
+    pub syntax_check: bool,
+}
 
 #[derive(Debug, Clone)]
 enum HunkLine {
@@ -573,7 +889,7 @@ impl Tool for ApplyPatchTool {
         }
 
         if is_codex_patch(patch_text) {
-            return apply_codex_patch(ctx, patch_text).await;
+            return apply_codex_patch(ctx, patch_text, self.syntax_check).await;
         }
 
         let file_patches = match parse_unified_diff(patch_text) {
@@ -589,6 +905,7 @@ impl Tool for ApplyPatchTool {
 
         let mut summary_lines = Vec::new();
         let mut applied_files = Vec::new();
+        let mut syntax_diags = Vec::new();
 
         for fp in &file_patches {
             let is_create = fp.old_path == "/dev/null";
@@ -609,6 +926,11 @@ impl Tool for ApplyPatchTool {
                     Err(e) => return Ok(tool_error("apply_patch", e.to_string())),
                 };
                 ctx.backend.write_file(&target, new_content.as_bytes()).await?;
+                if self.syntax_check
+                    && let Some(diag) = syntax_check::check_syntax(&target, &new_content)
+                {
+                    syntax_diags.push(diag);
+                }
                 summary_lines.push(format!("A {rel}"));
                 applied_files.push(json!({ "action": "create", "path": rel }));
             } else if is_delete {
@@ -665,19 +987,30 @@ impl Tool for ApplyPatchTool {
                     Err(e) => return Ok(tool_error("apply_patch", e.to_string())),
                 };
                 ctx.backend.write_file(&target, new_content.as_bytes()).await?;
+                if self.syntax_check
+                    && let Some(diag) = syntax_check::check_syntax(&target, &new_content)
+                {
+                    syntax_diags.push(diag);
+                }
                 summary_lines.push(format!("M {rel}"));
                 applied_files.push(json!({ "action": "modify", "path": rel }));
             }
         }
 
+        let mut content = format!(
+            "Applied patch to {} file(s):\n{}",
+            applied_files.len(),
+            summary_lines.join("\n")
+        );
+        if !syntax_diags.is_empty() {
+            content.push('\n');
+            content.push_str(&syntax_diags.join("\n"));
+        }
+
         Ok(ToolResult {
             call_id: String::new(),
             name: "apply_patch".to_string(),
-            content: format!(
-                "Applied patch to {} file(s):\n{}",
-                applied_files.len(),
-                summary_lines.join("\n")
-            ),
+            content,
             is_error: false,
             metadata: Some(json!({ "files": applied_files })),
         })
@@ -1250,7 +1583,11 @@ fn apply_codex_chunks(old_text: &str, chunks: &[CodexChunk], display_path: &str)
     Ok(rendered)
 }
 
-async fn apply_codex_patch(ctx: &ToolContext, patch_text: &str) -> Result<ToolResult> {
+async fn apply_codex_patch(
+    ctx: &ToolContext,
+    patch_text: &str,
+    syntax_check: bool,
+) -> Result<ToolResult> {
     let ops = match parse_codex_patch(patch_text) {
         Ok(ops) => ops,
         Err(e) => return Ok(tool_error("apply_patch", format!("Invalid patch: {e}"))),
@@ -1264,6 +1601,7 @@ async fn apply_codex_patch(ctx: &ToolContext, patch_text: &str) -> Result<ToolRe
 
     let mut summary_lines = Vec::new();
     let mut applied_files = Vec::new();
+    let mut syntax_diags = Vec::new();
 
     for op in &ops {
         match op {
@@ -1274,6 +1612,11 @@ async fn apply_codex_patch(ctx: &ToolContext, patch_text: &str) -> Result<ToolRe
                     content.push('\n');
                 }
                 ctx.backend.write_file(&target, content.as_bytes()).await?;
+                if syntax_check
+                    && let Some(diag) = syntax_check::check_syntax(&target, &content)
+                {
+                    syntax_diags.push(diag);
+                }
                 summary_lines.push(format!("A {path}"));
                 applied_files.push(json!({ "action": "create", "path": path }));
             }
@@ -1330,6 +1673,11 @@ async fn apply_codex_patch(ctx: &ToolContext, patch_text: &str) -> Result<ToolRe
                     if dest != src {
                         tokio::fs::remove_file(&src).await?;
                     }
+                    if syntax_check
+                        && let Some(diag) = syntax_check::check_syntax(&dest, &new_content)
+                    {
+                        syntax_diags.push(diag);
+                    }
                     summary_lines.push(format!("R {path} -> {dest_rel}"));
                     applied_files.push(json!({
                         "action": "move",
@@ -1340,6 +1688,11 @@ async fn apply_codex_patch(ctx: &ToolContext, patch_text: &str) -> Result<ToolRe
                     ctx.backend
                         .write_file(&src, new_content.as_bytes())
                         .await?;
+                    if syntax_check
+                        && let Some(diag) = syntax_check::check_syntax(&src, &new_content)
+                    {
+                        syntax_diags.push(diag);
+                    }
                     summary_lines.push(format!("M {path}"));
                     applied_files.push(json!({ "action": "modify", "path": path }));
                 }
@@ -1347,14 +1700,20 @@ async fn apply_codex_patch(ctx: &ToolContext, patch_text: &str) -> Result<ToolRe
         }
     }
 
+    let mut content = format!(
+        "Applied patch to {} file(s):\n{}",
+        applied_files.len(),
+        summary_lines.join("\n")
+    );
+    if !syntax_diags.is_empty() {
+        content.push('\n');
+        content.push_str(&syntax_diags.join("\n"));
+    }
+
     Ok(ToolResult {
         call_id: String::new(),
         name: "apply_patch".to_string(),
-        content: format!(
-            "Applied patch to {} file(s):\n{}",
-            applied_files.len(),
-            summary_lines.join("\n")
-        ),
+        content,
         is_error: false,
         metadata: Some(json!({ "files": applied_files })),
     })

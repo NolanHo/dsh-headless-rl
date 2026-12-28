@@ -22,6 +22,6 @@ pub use tier_a::{
     HandoffMode, HandoffPlugin, TierAConfig, register_tier_a, register_tier_a_with_economic_gate,
 };
 pub use tier_b::{
-    ForkInspectorConfig, ForkInspectorMode, ForkInspectorPlugin, PtcLang, PtcMode, TierBConfig,
-    TierBHandles, register_tier_b,
+    ForkInspectorConfig, ForkInspectorMode, ForkInspectorPlugin, PtcLang, PtcMode,
+    StuckEscalationConfig, StuckEscalationPlugin, TierBConfig, TierBHandles, register_tier_b,
 };

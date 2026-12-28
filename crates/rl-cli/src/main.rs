@@ -261,6 +261,34 @@ struct SharedEndpointArgs {
     #[arg(long, env = "DSH_RL_FORK_INSPECTOR_GOAL_GATED", default_value_t = false)]
     fork_inspector_goal_gated: bool,
 
+    /// Opt-in (Wave 15): enable safe 3-tier fuzzy fallback (line-trimmed + indent-normalized, unique match only) in `edit`.
+    #[arg(long, env = "DSH_RL_EDIT_FUZZY", default_value_t = false)]
+    edit_fuzzy: bool,
+
+    /// Opt-in (Wave 15): append instant zero-LSP tree-sitter/JSON syntax diagnostics to `edit`/`write`/`apply_patch` on syntax errors.
+    #[arg(long, env = "DSH_RL_EDIT_SYNTAX_CHECK", default_value_t = false)]
+    edit_syntax_check: bool,
+
+    /// Opt-in (Wave 15): file editing mode: `standard` (default) or `hashline` (OMP-style `LINE:HASH|` anchors in `read` + anchor range edits in `edit`).
+    #[arg(long, env = "DSH_RL_EDIT_MODE", default_value = "standard")]
+    edit_mode: String,
+
+    /// Opt-in (Wave 15): enable clean-slate `StuckEscalationPlugin` root-cause diagnoser after repeated consecutive failures.
+    #[arg(long, env = "DSH_RL_STUCK_ESCALATION", default_value_t = false)]
+    stuck_escalation: bool,
+
+    /// Consecutive failure threshold for `StuckEscalationPlugin` (default: 4).
+    #[arg(long, env = "DSH_RL_STUCK_ESCALATION_THRESHOLD", default_value_t = 4)]
+    stuck_escalation_threshold: u32,
+
+    /// Maximum clean-slate diagnoses per rollout for `StuckEscalationPlugin` (default: 2).
+    #[arg(long, env = "DSH_RL_STUCK_ESCALATION_MAX", default_value_t = 2)]
+    stuck_escalation_max: u32,
+
+    /// Optional separate model ID for `StuckEscalationPlugin` diagnoser calls.
+    #[arg(long, env = "DSH_RL_STUCK_ESCALATION_MODEL")]
+    stuck_escalation_model: Option<String>,
+
     /// Optional per-call Python execution timeout in milliseconds for `run_code` (default: 180000; paused during host tool calls).
     #[arg(long, env = "DSH_RL_PTC_TIMEOUT_MS")]
     ptc_timeout_ms: Option<u64>,
@@ -801,6 +829,13 @@ async fn build_episode_runtime(
     fork_inspector_min_steps: u32,
     fork_inspector_max_steps: u32,
     fork_inspector_goal_gated: bool,
+    edit_fuzzy: bool,
+    edit_syntax_check: bool,
+    edit_hashline: bool,
+    enable_stuck_escalation: bool,
+    stuck_escalation_threshold: u32,
+    stuck_escalation_max: u32,
+    stuck_escalation_model: Option<String>,
     constitution: ConstitutionConfig,
     ledger_path: Option<PathBuf>,
     scratch_dir: PathBuf,
@@ -816,6 +851,9 @@ async fn build_episode_runtime(
         enable_apply_patch: switches.apply_patch,
         enable_search: switches.search,
         enable_todo: switches.todo,
+        edit_fuzzy,
+        edit_syntax_check,
+        edit_hashline,
     };
     let builtin = register_builtin_tools_with_config(&mut registry, &builtin_cfg);
 
@@ -907,6 +945,10 @@ async fn build_episode_runtime(
     tb_cfg.fork_inspector.min_steps = fork_inspector_min_steps;
     tb_cfg.fork_inspector.max_inspector_steps = fork_inspector_max_steps;
     tb_cfg.fork_inspector.goal_gated = fork_inspector_goal_gated;
+    tb_cfg.enable_stuck_escalation = enable_stuck_escalation;
+    tb_cfg.stuck_escalation.failure_threshold = stuck_escalation_threshold;
+    tb_cfg.stuck_escalation.max_escalations = stuck_escalation_max;
+    tb_cfg.stuck_escalation.diagnoser_model = stuck_escalation_model;
     switches.apply_to_tier_b(&mut tb_cfg);
     let tier_b = Some(register_tier_b(&mut registry, registry_handle.clone(), tb_cfg).await?);
 
@@ -1157,6 +1199,13 @@ async fn handle_rpc_request(
                     defaults.fork_inspector_min_steps,
                     defaults.fork_inspector_max_steps,
                     defaults.fork_inspector_goal_gated,
+                    defaults.edit_fuzzy,
+                    defaults.edit_syntax_check,
+                    defaults.edit_mode.eq_ignore_ascii_case("hashline"),
+                    defaults.stuck_escalation,
+                    defaults.stuck_escalation_threshold,
+                    defaults.stuck_escalation_max,
+                    defaults.stuck_escalation_model.clone(),
                     ConstitutionConfig {
                         profile: resolve_constitution_profile(
                             &defaults.constitution_profile,
@@ -1512,6 +1561,13 @@ async fn main() -> Result<()> {
                 endpoint.fork_inspector_min_steps,
                 endpoint.fork_inspector_max_steps,
                 endpoint.fork_inspector_goal_gated,
+                endpoint.edit_fuzzy,
+                endpoint.edit_syntax_check,
+                endpoint.edit_mode.eq_ignore_ascii_case("hashline"),
+                endpoint.stuck_escalation,
+                endpoint.stuck_escalation_threshold,
+                endpoint.stuck_escalation_max,
+                endpoint.stuck_escalation_model,
                 ConstitutionConfig {
                     profile: resolve_constitution_profile(
                         &endpoint.constitution_profile,
@@ -1707,6 +1763,13 @@ async fn main() -> Result<()> {
                         ep.fork_inspector_min_steps,
                         ep.fork_inspector_max_steps,
                         ep.fork_inspector_goal_gated,
+                        ep.edit_fuzzy,
+                        ep.edit_syntax_check,
+                        ep.edit_mode.eq_ignore_ascii_case("hashline"),
+                        ep.stuck_escalation,
+                        ep.stuck_escalation_threshold,
+                        ep.stuck_escalation_max,
+                        ep.stuck_escalation_model.clone(),
                         ConstitutionConfig {
                             profile: resolve_constitution_profile(
                                 &ep.constitution_profile,
@@ -1886,6 +1949,13 @@ async fn main() -> Result<()> {
                         ep.fork_inspector_min_steps,
                         ep.fork_inspector_max_steps,
                         ep.fork_inspector_goal_gated,
+                        ep.edit_fuzzy,
+                        ep.edit_syntax_check,
+                        ep.edit_mode.eq_ignore_ascii_case("hashline"),
+                        ep.stuck_escalation,
+                        ep.stuck_escalation_threshold,
+                        ep.stuck_escalation_max,
+                        ep.stuck_escalation_model.clone(),
                         ConstitutionConfig {
                             profile: resolve_constitution_profile(
                                 &ep.constitution_profile,

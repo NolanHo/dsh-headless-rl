@@ -7,6 +7,7 @@
 pub mod bash;
 pub mod fs;
 pub mod search;
+pub mod syntax_check;
 pub mod todo;
 
 use std::sync::Arc;
@@ -18,7 +19,7 @@ pub use bash::{
     BashTool, JobKillTool, JobListTool, JobManager, JobOutputSnapshot, JobOutputTool, JobStatus,
     JobSummary,
 };
-pub use fs::{ApplyPatchTool, FsEditTool, FsReadTool, FsWriteTool, resolve_path};
+pub use fs::{ApplyPatchTool, FsEditTool, FsReadTool, FsWriteTool, line_hash, resolve_path};
 pub use search::{GlobTool, GrepTool};
 pub use todo::{TodoItem, TodoStore, TodoTool};
 
@@ -48,6 +49,18 @@ pub struct BuiltinToolsConfig {
     /// Register `todo_write`.
     #[serde(default = "default_true")]
     pub enable_todo: bool,
+    /// Opt-in (Wave 15): enable safe 3-tier fuzzy fallback (line-trimmed + indent-normalized,
+    /// strict unique match required) in `edit` when exact `old_string` has 0 matches.
+    #[serde(default)]
+    pub edit_fuzzy: bool,
+    /// Opt-in (Wave 15): append sub-ms zero-LSP tree-sitter/JSON syntax diagnostics to
+    /// `edit`, `write`, and `apply_patch` responses whenever a modified file has syntax errors.
+    #[serde(default)]
+    pub edit_syntax_check: bool,
+    /// Opt-in (Wave 15): enable OMP-style `LINE:HASH|` anchors in `read` and anchor-based
+    /// `start_anchor`/`end_anchor` range replacement in `edit`.
+    #[serde(default)]
+    pub edit_hashline: bool,
 }
 
 impl Default for BuiltinToolsConfig {
@@ -59,6 +72,9 @@ impl Default for BuiltinToolsConfig {
             enable_apply_patch: true,
             enable_search: true,
             enable_todo: true,
+            edit_fuzzy: false,
+            edit_syntax_check: false,
+            edit_hashline: false,
         }
     }
 }
@@ -92,12 +108,22 @@ pub fn register_builtin_tools_with_config(
         registry.register_tool(Arc::new(JobKillTool::new(jobs.clone())));
     }
     if cfg.enable_fs {
-        registry.register_tool(Arc::new(FsReadTool));
-        registry.register_tool(Arc::new(FsWriteTool));
-        registry.register_tool(Arc::new(FsEditTool));
+        registry.register_tool(Arc::new(FsReadTool {
+            hashline: cfg.edit_hashline,
+        }));
+        registry.register_tool(Arc::new(FsWriteTool {
+            syntax_check: cfg.edit_syntax_check,
+        }));
+        registry.register_tool(Arc::new(FsEditTool {
+            fuzzy: cfg.edit_fuzzy,
+            syntax_check: cfg.edit_syntax_check,
+            hashline: cfg.edit_hashline,
+        }));
     }
     if cfg.enable_apply_patch {
-        registry.register_tool(Arc::new(ApplyPatchTool));
+        registry.register_tool(Arc::new(ApplyPatchTool {
+            syntax_check: cfg.edit_syntax_check,
+        }));
     }
     if cfg.enable_search {
         registry.register_tool(Arc::new(GlobTool));
@@ -345,9 +371,9 @@ mod tests {
         let scratch = tempdir().unwrap();
         let ctx = make_ctx(dir.path(), scratch.path());
 
-        let write_tool = FsWriteTool;
-        let read_tool = FsReadTool;
-        let edit_tool = FsEditTool;
+        let write_tool = FsWriteTool::default();
+        let read_tool = FsReadTool::default();
+        let edit_tool = FsEditTool::default();
 
         let w = write_tool
             .execute(
@@ -438,7 +464,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let scratch = tempdir().unwrap();
         let ctx = make_ctx(dir.path(), scratch.path());
-        let patch_tool = ApplyPatchTool;
+        let patch_tool = ApplyPatchTool::default();
 
         std::fs::write(
             dir.path().join("src.rs"),
@@ -484,7 +510,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let scratch = tempdir().unwrap();
         let ctx = make_ctx(dir.path(), scratch.path());
-        let patch_tool = ApplyPatchTool;
+        let patch_tool = ApplyPatchTool::default();
 
         std::fs::write(dir.path().join("a.txt"), "one\ntwo\nthree\nfour\n").unwrap();
         std::fs::write(dir.path().join("old.txt"), "goodbye\n").unwrap();
@@ -680,5 +706,112 @@ mod tests {
             .unwrap();
         assert!(!legacy_write.is_error);
         assert_eq!(store.snapshot_lines().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn wave15_fuzzy_edit_syntax_check_and_hashline() {
+        let dir = tempdir().unwrap();
+        let scratch = tempdir().unwrap();
+        let ctx = make_ctx(dir.path(), scratch.path());
+
+        let write_tool = FsWriteTool { syntax_check: true };
+        let read_hl = FsReadTool { hashline: true };
+        let edit_fuzzy_diag = FsEditTool {
+            fuzzy: true,
+            syntax_check: true,
+            hashline: false,
+        };
+        let edit_hl = FsEditTool {
+            fuzzy: false,
+            syntax_check: true,
+            hashline: true,
+        };
+
+        // 1) Write valid python -> zero syntax diagnostics
+        let ok_w = write_tool
+            .execute(
+                &ctx,
+                json!({
+                    "file_path": "app.py",
+                    "content": "def greet(name):\n    if name:\n        return f'hi {name}'\n    return 'hi'\n"
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(!ok_w.is_error);
+        assert!(!ok_w.content.contains("<syntax_diagnostics"));
+
+        // 2) Safe 3-tier fuzzy edit (indent-normalized) succeeds on unique match & detects syntax error
+        let fuzzy_res = edit_fuzzy_diag
+            .execute(
+                &ctx,
+                json!({
+                    "file_path": "app.py",
+                    "old_string": "if name:\n    return f'hi {name}'",
+                    "new_string": "if name:\n    return f'hello {name}'"
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(!fuzzy_res.is_error, "fuzzy edit failed: {}", fuzzy_res.content);
+        assert!(fuzzy_res.content.contains("[fuzzy: indent-normalized]"));
+        assert!(!fuzzy_res.content.contains("<syntax_diagnostics"));
+        let after_fuzzy = std::fs::read_to_string(dir.path().join("app.py")).unwrap();
+        assert!(after_fuzzy.contains("        return f'hello {name}'"));
+
+        // 3) Introducing a syntax error immediately appends <syntax_diagnostics>
+        let bad_edit = edit_fuzzy_diag
+            .execute(
+                &ctx,
+                json!({
+                    "file_path": "app.py",
+                    "old_string": "def greet(name):",
+                    "new_string": "def greet(name:"
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(!bad_edit.is_error);
+        assert!(bad_edit.content.contains("<syntax_diagnostics"));
+
+        // 4) Hashline read emits LINE:HASH| and edit validates/replaces anchors cleanly
+        let read_res = read_hl
+            .execute(&ctx, json!({ "file_path": "app.py" }))
+            .await
+            .unwrap();
+        let l1_hash = line_hash("def greet(name:");
+        assert!(read_res.content.contains(&format!("1:{l1_hash}| def greet(name:")));
+
+        // Stale anchor rejected before writing
+        let stale = edit_hl
+            .execute(
+                &ctx,
+                json!({
+                    "file_path": "app.py",
+                    "start_anchor": "1:00",
+                    "new_string": "def greet(name):"
+                }),
+            )
+            .await
+            .unwrap();
+        if l1_hash != "00" {
+            assert!(stale.is_error);
+            assert!(stale.content.contains("Stale start_anchor"));
+        }
+
+        // Valid anchor fixes the syntax error cleanly -> 0 diagnostics!
+        let fixed = edit_hl
+            .execute(
+                &ctx,
+                json!({
+                    "file_path": "app.py",
+                    "start_anchor": format!("1:{l1_hash}"),
+                    "new_string": "def greet(name):"
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(!fixed.is_error, "hashline edit failed: {}", fixed.content);
+        assert!(!fixed.content.contains("<syntax_diagnostics"));
     }
 }

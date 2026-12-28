@@ -29,7 +29,7 @@ use serde_json::{Value, json};
 
 use super::goal::{GoalPlugin, GoalState};
 
-const MUTATING_TOOLS: &[&str] = &[
+pub(crate) const MUTATING_TOOLS: &[&str] = &[
     "write",
     "edit",
     "apply_patch",
@@ -304,7 +304,7 @@ impl ForkInspectorPlugin {
         }
     }
 
-    async fn collect_workspace_ground_truth(ctx: &ToolContext) -> (String, bool) {
+    pub(crate) async fn collect_workspace_ground_truth(ctx: &ToolContext) -> (String, bool) {
         let cmd = concat!(
             "if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then ",
             "ST=$(git status --short); ",
@@ -364,7 +364,7 @@ impl ForkInspectorPlugin {
         }
     }
 
-    fn truncate_utf8(text: &str, max_bytes: usize) -> String {
+    pub(crate) fn truncate_utf8(text: &str, max_bytes: usize) -> String {
         if text.len() <= max_bytes {
             return text.to_string();
         }
@@ -375,7 +375,7 @@ impl ForkInspectorPlugin {
         format!("{}\n...[truncated]", &text[..end])
     }
 
-    fn read_session_turns_tool_def() -> ToolDefinition {
+    pub(crate) fn read_session_turns_tool_def() -> ToolDefinition {
         ToolDefinition {
             name: "read_session_turns".to_string(),
             description: "Read-only paginated browser for parent conversation history (`user`, `assistant`, or `tool` messages). Supports human-style scrolling up/down page by page (`before`/`after` + `limit`), exact `indices`, `[start, end]` ranges, `roles` filtering, or `query` keyword search.".to_string(),
@@ -437,7 +437,7 @@ impl ForkInspectorPlugin {
     /// When `hide_final_assistant_preview` is true (code tasks with workspace changes), the final
     /// assistant reply preview is redacted from the upfront index to prevent confirmation bias
     /// (still readable on demand via `read_session_turns`).
-    fn build_session_turn_index(
+    pub(crate) fn build_session_turn_index(
         parent_messages: &[ChatMessage],
         hide_final_assistant_preview: bool,
     ) -> String {
@@ -533,7 +533,7 @@ impl ForkInspectorPlugin {
         out
     }
 
-    fn execute_read_session_turns(parent_messages: &[ChatMessage], args: &Value) -> String {
+    pub(crate) fn execute_read_session_turns(parent_messages: &[ChatMessage], args: &Value) -> String {
         let include_tool_calls = args
             .get("include_tool_calls")
             .and_then(|v| v.as_bool())

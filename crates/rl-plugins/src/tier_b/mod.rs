@@ -10,6 +10,7 @@ pub mod mcp;
 pub mod ptc;
 pub mod ptc_ts;
 pub mod skills;
+pub mod stuck_escalation;
 
 use std::sync::Arc;
 
@@ -31,6 +32,7 @@ pub use ptc::{
 };
 pub use ptc_ts::{PtcLang, PtcTsPromptSection, PtcTsTool};
 pub use skills::{SkillEntry, SkillTool, SkillsCatalog, SkillsConfig, SkillsPromptSection};
+pub use stuck_escalation::{StuckEscalationConfig, StuckEscalationPlugin};
 
 fn default_true() -> bool {
     true
@@ -73,6 +75,11 @@ pub struct TierBConfig {
     pub enable_fork_inspector: bool,
     #[serde(default)]
     pub fork_inspector: ForkInspectorConfig,
+    /// Opt-in (Wave 15): register clean-slate `StuckEscalationPlugin` diagnoser after repeated failures.
+    #[serde(default)]
+    pub enable_stuck_escalation: bool,
+    #[serde(default)]
+    pub stuck_escalation: StuckEscalationConfig,
 }
 
 impl Default for TierBConfig {
@@ -90,6 +97,8 @@ impl Default for TierBConfig {
             goal: GoalConfig::default(),
             enable_fork_inspector: false,
             fork_inspector: ForkInspectorConfig::default(),
+            enable_stuck_escalation: false,
+            stuck_escalation: StuckEscalationConfig::default(),
         }
     }
 }
@@ -208,7 +217,7 @@ pub async fn register_tier_b(
     let fork_inspector = if cfg.enable_fork_inspector {
         let inspector = Arc::new(ForkInspectorPlugin::with_goal_plugin(
             cfg.fork_inspector,
-            registry_handle,
+            registry_handle.clone(),
             goal.clone(),
         ));
         registry.register_pre_tool(inspector.clone());
@@ -217,6 +226,15 @@ pub async fn register_tier_b(
     } else {
         None
     };
+
+    if cfg.enable_stuck_escalation {
+        let stuck = Arc::new(StuckEscalationPlugin::new(
+            cfg.stuck_escalation,
+            registry_handle,
+        ));
+        registry.register_post_tool(stuck.clone());
+        registry.register_pre_step(stuck);
+    }
 
     Ok(TierBHandles {
         ptc,
