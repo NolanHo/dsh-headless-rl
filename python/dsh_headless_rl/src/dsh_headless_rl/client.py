@@ -36,7 +36,7 @@ class RolloutRequest:
     seed: int | None = None
     max_steps: int = 64
     max_wall_ms: int = 600_000
-    max_total_tokens: int = 1_000_000
+    max_total_tokens: int = 0
     stream: bool = True
     logprobs: bool = True
     top_logprobs: int | None = None

@@ -345,8 +345,8 @@ enum Commands {
         #[arg(long, default_value_t = 600_000)]
         max_wall_ms: u64,
 
-        /// Maximum cumulative tokens per rollout.
-        #[arg(long, default_value_t = 1_000_000)]
+        /// Maximum cumulative tokens per rollout (0 = unlimited).
+        #[arg(long, default_value_t = 0)]
         max_total_tokens: u64,
 
         /// Optional goal statement activating the headless GoalTurnGuard driver.
@@ -1249,7 +1249,7 @@ async fn handle_rpc_request(
                         .unwrap_or(!defaults.no_clear_thinking_on_new_turn),
                     budget: RolloutBudget {
                         max_steps: params.max_steps.unwrap_or(64),
-                        max_total_tokens: params.max_total_tokens.unwrap_or(1_000_000),
+                        max_total_tokens: params.max_total_tokens.unwrap_or(0),
                         max_wall_ms: params.max_wall_ms.unwrap_or(600_000),
                         max_parallel_tool_calls: 16,
                     },

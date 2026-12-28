@@ -139,7 +139,7 @@ impl Default for RolloutBudget {
     fn default() -> Self {
         Self {
             max_steps: 64,
-            max_total_tokens: 1_000_000,
+            max_total_tokens: 0,
             max_wall_ms: 600_000,
             max_parallel_tool_calls: 16,
         }

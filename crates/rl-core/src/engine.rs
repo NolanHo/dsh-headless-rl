@@ -419,18 +419,21 @@ impl AgentRunner {
                 stop_reason = RolloutStopReason::Cancelled;
                 break;
             }
-            // Hard wall-clock (excluding upstream retry waits), step, and token budget checks
-            if steps_taken >= config.budget.max_steps {
+            // Hard wall-clock (excluding upstream retry waits), step, and token budget checks.
+            // A value of 0 disables that specific cap (unlimited).
+            if config.budget.max_steps > 0 && steps_taken >= config.budget.max_steps {
                 stop_reason = RolloutStopReason::MaxSteps;
                 break;
             }
             let active_wall_ms =
                 (started.elapsed().as_millis() as u64).saturating_sub(upstream_retry_wait_ms);
-            if active_wall_ms >= config.budget.max_wall_ms {
+            if config.budget.max_wall_ms > 0 && active_wall_ms >= config.budget.max_wall_ms {
                 stop_reason = RolloutStopReason::Timeout;
                 break;
             }
-            if cumulative_usage.total_tokens() >= config.budget.max_total_tokens {
+            if config.budget.max_total_tokens > 0
+                && cumulative_usage.total_tokens() >= config.budget.max_total_tokens
+            {
                 stop_reason = RolloutStopReason::MaxTokens;
                 break;
             }
