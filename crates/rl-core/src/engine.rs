@@ -590,25 +590,44 @@ impl AgentRunner {
             cumulative_usage.add_assign(&resp.usage);
             last_step_usage = Some(resp.usage.clone());
 
-            if !resp.prompt_token_ids.is_empty()
-                || !resp.response_token_ids.is_empty()
-                || !resp.response_logprobs.is_empty()
-                || !resp.response_top_logprobs.is_empty()
+            if (config.logprobs || config.return_token_ids)
+                && (!resp.prompt_token_ids.is_empty()
+                    || !resp.response_token_ids.is_empty()
+                    || !resp.response_logprobs.is_empty()
+                    || !resp.response_top_logprobs.is_empty())
             {
                 let trace = StepTokenTrace {
                     step: steps_taken,
-                    prompt_token_ids: resp.prompt_token_ids.clone(),
-                    response_token_ids: resp.response_token_ids.clone(),
-                    response_logprobs: resp.response_logprobs.clone(),
-                    response_top_logprobs: resp.response_top_logprobs.clone(),
+                    prompt_token_ids: if config.return_token_ids {
+                        resp.prompt_token_ids.clone()
+                    } else {
+                        Vec::new()
+                    },
+                    response_token_ids: if config.return_token_ids {
+                        resp.response_token_ids.clone()
+                    } else {
+                        Vec::new()
+                    },
+                    response_logprobs: if config.logprobs {
+                        resp.response_logprobs.clone()
+                    } else {
+                        Vec::new()
+                    },
+                    response_top_logprobs: if config.logprobs {
+                        resp.response_top_logprobs.clone()
+                    } else {
+                        Vec::new()
+                    },
                     finish_reason: resp.finish_reason.clone(),
                 };
-                emit(
-                    "plugin:rl/tokens",
-                    serde_json::to_value(&trace)?,
-                    true,
-                )?;
-                step_traces.push(trace);
+                if !trace.prompt_token_ids.is_empty()
+                    || !trace.response_token_ids.is_empty()
+                    || !trace.response_logprobs.is_empty()
+                    || !trace.response_top_logprobs.is_empty()
+                {
+                    emit("plugin:rl/tokens", serde_json::to_value(&trace)?, true)?;
+                    step_traces.push(trace);
+                }
             }
 
             let assistant_msg = ChatMessage::assistant(
@@ -1082,5 +1101,47 @@ mod tests {
         assert_eq!(traj.stop_reason, RolloutStopReason::Cancelled);
         let stored = read_session_log(&log_path).unwrap();
         assert!(stored.events.iter().any(|e| e.event_type == "turn/end"));
+    }
+
+    #[tokio::test]
+    async fn skips_proxy_injected_tokens_when_logprobs_and_return_token_ids_disabled() {
+        let dir = tempdir().unwrap();
+        let log_path = dir.path().join("no_bloat.v4.jsonl.zstd");
+        // Simulate transparent ModelProxy injecting token IDs & logprobs into response
+        // even when caller passed `--no-logprobs --no-return-token-ids`.
+        let llm = Arc::new(ScriptedLlm {
+            responses: Mutex::new(vec![CompletionResponse {
+                id: Some("r1".into()),
+                content: Some("done".into()),
+                finish_reason: Some("stop".into()),
+                prompt_token_ids: vec![10, 11, 12, 13],
+                response_token_ids: vec![20, 21],
+                response_logprobs: vec![-0.1, -0.2],
+                ..Default::default()
+            }]),
+        });
+        let runner = AgentRunner::new(
+            llm,
+            Arc::new(LocalBackend),
+            Arc::new(PluginRegistry::new()),
+        );
+        let cfg = RolloutConfig {
+            cwd: dir.path().to_path_buf(),
+            scratch_dir: dir.path().join("scratch"),
+            session_log_path: Some(log_path.clone()),
+            logprobs: false,
+            return_token_ids: false,
+            ..Default::default()
+        };
+        let traj = runner.run(cfg, "hi").await.unwrap();
+        assert_eq!(traj.stop_reason, RolloutStopReason::Completed);
+        assert!(traj.step_traces.is_empty());
+        assert!(traj.token_ids.is_empty());
+        assert!(traj.logprobs.is_empty());
+        let stored = read_session_log(&log_path).unwrap();
+        assert!(
+            stored.events.iter().all(|e| e.event_type != "plugin:rl/tokens"),
+            "proxy-injected token arrays must not bloat session.v4 when --no-logprobs --no-return-token-ids"
+        );
     }
 }
