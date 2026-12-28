@@ -330,7 +330,7 @@ impl AgentRunner {
     #[allow(clippy::too_many_arguments)]
     async fn run_with_initial_state(
         &self,
-        config: RolloutConfig,
+        mut config: RolloutConfig,
         header: SessionHeader,
         prefix_events: Vec<SessionEvent>,
         parent_id: Option<String>,
@@ -472,6 +472,34 @@ impl AgentRunner {
                             }),
                             false,
                         )?;
+                    }
+                    PreStepDecision::Reconfigure {
+                        seed,
+                        inject_user_message,
+                    } => {
+                        if let Some(new_seed) = seed {
+                            config.seed = Some(new_seed);
+                            emit(
+                                "plugin:rl/seed-reconfigured",
+                                json!({ "hook": hook.id(), "step": steps_taken, "seed": new_seed }),
+                                true,
+                            )?;
+                        }
+                        if let Some(text) = inject_user_message {
+                            if config.clear_thinking_on_new_turn {
+                                clear_prior_reasoning(&mut messages);
+                            }
+                            messages.push(ChatMessage::user(text.clone()));
+                            emit(
+                                "user/message",
+                                json!({
+                                    "id": format!("msg-{}", uuid::Uuid::new_v4()),
+                                    "content": [{ "type": "text", "text": text }],
+                                    "source": { "kind": "system_nudge", "hook": hook.id() },
+                                }),
+                                false,
+                            )?;
+                        }
                     }
                     PreStepDecision::Stop { reason, stop_kind } => {
                         emit(

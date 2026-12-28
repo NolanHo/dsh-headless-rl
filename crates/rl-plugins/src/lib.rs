@@ -19,7 +19,8 @@ pub use sol_pi::{
 };
 pub use tier_a::{
     CompactionConfig, CompactionPlugin, DirtyEditGuardConfig, DirtyEditGuardPlugin, HandoffConfig,
-    HandoffMode, HandoffPlugin, TierAConfig, register_tier_a, register_tier_a_with_economic_gate,
+    HandoffMode, HandoffPlugin, TierAConfig, TurnSnapshotConfig, TurnSnapshotPlugin,
+    register_tier_a, register_tier_a_with_economic_gate,
 };
 pub use tier_b::{
     ForkInspectorConfig, ForkInspectorMode, ForkInspectorPlugin, PtcLang, PtcMode,

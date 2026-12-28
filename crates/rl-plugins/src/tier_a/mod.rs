@@ -13,6 +13,7 @@ pub mod handoff;
 pub mod spill_compact;
 pub mod subagent;
 pub mod thrash_guard;
+pub mod turn_snapshot;
 
 /// Backward-compatible module re-export pointing to [`handoff`].
 pub use handoff as compaction;
@@ -38,6 +39,7 @@ pub use subagent::{
     SubagentTurnGuard, WaitAgentTool,
 };
 pub use thrash_guard::{ThrashGuardConfig, ThrashGuardPlugin};
+pub use turn_snapshot::{TurnSnapshotConfig, TurnSnapshotPlugin};
 
 /// Combined configuration for all Tier A plugins.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -58,6 +60,8 @@ pub struct TierAConfig {
     pub subagent: SubagentConfig,
     pub enable_dirty_edit_guard: bool,
     pub dirty_edit_guard: DirtyEditGuardConfig,
+    pub enable_turn_snapshot: bool,
+    pub turn_snapshot: TurnSnapshotConfig,
 }
 
 impl Default for TierAConfig {
@@ -78,6 +82,8 @@ impl Default for TierAConfig {
             subagent: SubagentConfig::default(),
             enable_dirty_edit_guard: false,
             dirty_edit_guard: DirtyEditGuardConfig::default(),
+            enable_turn_snapshot: false,
+            turn_snapshot: TurnSnapshotConfig::default(),
         }
     }
 }
@@ -142,5 +148,11 @@ pub fn register_tier_a_with_economic_gate(
         registry.register_pre_tool(guard.clone());
         registry.register_post_tool(guard.clone());
         registry.register_turn_guard(guard);
+    }
+
+    // Registered last among pre_step hooks so snapshots capture post-handoff state and
+    // never fire when an earlier hook decides to stop.
+    if cfg.enable_turn_snapshot {
+        registry.register_pre_step(Arc::new(TurnSnapshotPlugin::new(cfg.turn_snapshot)));
     }
 }

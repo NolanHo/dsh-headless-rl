@@ -157,6 +157,15 @@ pub const PLUGIN_CATALOG: &[PluginDescriptor] = &[
         hooks: &["pre_tool", "post_tool", "turn_guard"],
         description: "Zero-LLM deterministic host state machine blocking turn exit when workspace files were modified after the last passing verification",
     },
+    PluginDescriptor {
+        id: "turn_snapshot",
+        aliases: &["e2b_snapshot", "snapshot"],
+        tier: "tier_a",
+        default_enabled: false,
+        tools: &[],
+        hooks: &["pre_step"],
+        description: "E2B live MicroVM logarithmic turn-snapshot plugin (POST /v1/_sandbox/snapshot) with automatic seed hot-rebind on counterfactual fork resume and silent 501/429 Docker fallback",
+    },
     // Tier B advanced plugins (4)
     PluginDescriptor {
         id: "ptc",
@@ -295,6 +304,7 @@ pub struct PluginSwitchSet {
     pub code_structure: bool,
     pub subagent: bool,
     pub dirty_edit_guard: bool,
+    pub turn_snapshot: bool,
     // Tier B
     pub ptc: bool,
     pub skills: bool,
@@ -331,6 +341,7 @@ impl Default for PluginSwitchSet {
             code_structure: false,
             subagent: false,
             dirty_edit_guard: false,
+            turn_snapshot: false,
             ptc: false,
             skills: true,
             mcp: true,
@@ -364,6 +375,7 @@ impl PluginSwitchSet {
             self.code_structure = false;
             self.subagent = false;
             self.dirty_edit_guard = false;
+            self.turn_snapshot = false;
         }
         if !enable_tier_b {
             self.ptc = false;
@@ -408,6 +420,7 @@ impl PluginSwitchSet {
             "code_structure" => self.code_structure = enabled,
             "subagent" => self.subagent = enabled,
             "dirty_edit_guard" => self.dirty_edit_guard = enabled,
+            "turn_snapshot" => self.turn_snapshot = enabled,
             "ptc" => self.ptc = enabled,
             "skills" => self.skills = enabled,
             "mcp" => self.mcp = enabled,
@@ -457,6 +470,7 @@ impl PluginSwitchSet {
         cfg.enable_code_structure = self.code_structure;
         cfg.enable_subagent = self.subagent;
         cfg.enable_dirty_edit_guard = self.dirty_edit_guard;
+        cfg.enable_turn_snapshot = self.turn_snapshot;
     }
 
     /// Apply this switch set onto a `TierBConfig`.
@@ -494,7 +508,7 @@ impl PluginSwitchSet {
             .collect()
     }
 
-    fn as_pairs(&self) -> [(&'static str, bool); 25] {
+    fn as_pairs(&self) -> [(&'static str, bool); 26] {
         [
             ("bash", self.bash),
             ("jobs", self.jobs),
@@ -510,6 +524,7 @@ impl PluginSwitchSet {
             ("code_structure", self.code_structure),
             ("subagent", self.subagent),
             ("dirty_edit_guard", self.dirty_edit_guard),
+            ("turn_snapshot", self.turn_snapshot),
             ("ptc", self.ptc),
             ("skills", self.skills),
             ("mcp", self.mcp),
@@ -563,7 +578,7 @@ mod tests {
 
     #[test]
     fn supports_leave_one_out_and_additive_ablations_across_all_24_plugins() {
-        assert_eq!(PLUGIN_CATALOG.len(), 25);
+        assert_eq!(PLUGIN_CATALOG.len(), 26);
 
         // Leave-one-out & opt-in via aliases & hyphenated names across all 24 plugins
         let mut set = PluginSwitchSet::default();
