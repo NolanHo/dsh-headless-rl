@@ -11,7 +11,7 @@
 //!   `PreStepDecision::Reconfigure { seed, .. }` to hot-rebind the live `RolloutConfig.seed`
 //!   so counterfactual forks diverge cleanly on the very next LLM step.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fs::{OpenOptions, create_dir_all};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -66,7 +66,7 @@ impl Default for TurnSnapshotConfig {
             schedule_steps,
             max_snapshots: 12,
             max_tree_depth,
-            timeout_ms: 120_000,
+            timeout_ms: 360_000,
             events_log_path: PathBuf::from("/logs/agent/turn-snapshots.jsonl"),
             label_prefix: "log-step".to_string(),
             base_url: None,
@@ -122,7 +122,7 @@ struct SnapshotResponse {
 pub struct TurnSnapshotPlugin {
     cfg: TurnSnapshotConfig,
     schedule: BTreeSet<u32>,
-    state: Mutex<SnapshotState>,
+    states: Mutex<HashMap<String, SnapshotState>>,
 }
 
 impl TurnSnapshotPlugin {
@@ -131,7 +131,7 @@ impl TurnSnapshotPlugin {
         Self {
             cfg,
             schedule,
-            state: Mutex::new(SnapshotState::default()),
+            states: Mutex::new(HashMap::new()),
         }
     }
 
@@ -195,14 +195,19 @@ impl PreStepHook for TurnSnapshotPlugin {
         }
 
         let tree_depth = {
-            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if st.disabled_by_proxy
-                || st.tree_depth >= self.cfg.max_tree_depth
-                || st.snapshots_taken >= self.cfg.max_snapshots
-            {
-                return Ok(PreStepDecision::Continue);
+            let guard = self.states.lock().unwrap_or_else(|e| e.into_inner());
+            let st = guard.get(&ctx.session_id);
+            if let Some(st) = st {
+                if st.disabled_by_proxy
+                    || st.tree_depth >= self.cfg.max_tree_depth
+                    || st.snapshots_taken >= self.cfg.max_snapshots
+                {
+                    return Ok(PreStepDecision::Continue);
+                }
+                st.tree_depth
+            } else {
+                0
             }
-            st.tree_depth
         };
 
         let Some(snap_url) = self
@@ -210,8 +215,8 @@ impl PreStepHook for TurnSnapshotPlugin {
             .as_deref()
             .and_then(resolve_snapshot_url)
         else {
-            if let Ok(mut st) = self.state.lock() {
-                st.disabled_by_proxy = true;
+            if let Ok(mut guard) = self.states.lock() {
+                guard.entry(ctx.session_id.clone()).or_default().disabled_by_proxy = true;
             }
             eprintln!("[{PLUGIN_ID}] disabled_no_base_url globalStep={global_step}");
             return Ok(PreStepDecision::Continue);
@@ -269,8 +274,8 @@ impl PreStepHook for TurnSnapshotPlugin {
         let status = resp.status().as_u16();
         let elapsed_ms = t0.elapsed().as_millis() as u64;
         if status == 429 || status == 501 {
-            if let Ok(mut st) = self.state.lock() {
-                st.disabled_by_proxy = true;
+            if let Ok(mut guard) = self.states.lock() {
+                guard.entry(ctx.session_id.clone()).or_default().disabled_by_proxy = true;
             }
             let rec = json!({
                 "event": "disabled_by_proxy",
@@ -297,10 +302,25 @@ impl PreStepHook for TurnSnapshotPlugin {
             return Ok(PreStepDecision::Continue);
         }
 
-        let data: SnapshotResponse = resp.json().await.unwrap_or_default();
+        let data: SnapshotResponse = match resp.json().await {
+            Ok(d) => d,
+            Err(err) => {
+                let rec = json!({
+                    "event": "snapshot_json_parse_error",
+                    "status": status,
+                    "globalStep": global_step,
+                    "elapsedMs": elapsed_ms,
+                    "error": err.to_string(),
+                });
+                eprintln!("[{PLUGIN_ID}] {rec}");
+                Self::append_event(&self.cfg.events_log_path, rec);
+                return Ok(PreStepDecision::Continue);
+            }
+        };
         if data.resumed == Some(true) {
             let new_depth = {
-                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut guard = self.states.lock().unwrap_or_else(|e| e.into_inner());
+                let st = guard.entry(ctx.session_id.clone()).or_default();
                 st.tree_depth = st.tree_depth.saturating_add(1);
                 st.tree_depth
             };
@@ -330,17 +350,16 @@ impl PreStepHook for TurnSnapshotPlugin {
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned);
 
-            if data.seed.is_some() || inject_msg.is_some() {
-                return Ok(PreStepDecision::Reconfigure {
-                    seed: data.seed,
-                    inject_user_message: inject_msg,
-                });
-            }
-            return Ok(PreStepDecision::Continue);
+            return Ok(PreStepDecision::Reconfigure {
+                seed: data.seed,
+                inject_user_message: inject_msg,
+                reset_wall_clock: true,
+            });
         }
 
         let taken = {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.states.lock().unwrap_or_else(|e| e.into_inner());
+            let st = guard.entry(ctx.session_id.clone()).or_default();
             st.snapshots_taken = st.snapshots_taken.saturating_add(1);
             st.snapshots_taken
         };
@@ -458,7 +477,10 @@ mod tests {
             plugin.before_step(&ctx, &mut msgs, &u1).await.unwrap(),
             PreStepDecision::Continue
         );
-        assert_eq!(plugin.state.lock().unwrap().snapshots_taken, 0);
+        assert_eq!(
+            plugin.states.lock().unwrap().get(&ctx.session_id).map(|s| s.snapshots_taken).unwrap_or(0),
+            0
+        );
 
         // Step 2: scheduled -> snapshot created
         let u2 = StepUsageContext { steps_taken: 2, ..Default::default() };
@@ -466,9 +488,12 @@ mod tests {
             plugin.before_step(&ctx, &mut msgs, &u2).await.unwrap(),
             PreStepDecision::Continue
         );
-        assert_eq!(plugin.state.lock().unwrap().snapshots_taken, 1);
+        assert_eq!(
+            plugin.states.lock().unwrap().get(&ctx.session_id).map(|s| s.snapshots_taken).unwrap_or(0),
+            1
+        );
 
-        // Resumed fork -> rebinds seed & caps tree_depth
+        // Resumed fork -> rebinds seed, resets wall clock & caps tree_depth
         let resume_url = spawn_mock_proxy(
             "200 OK",
             r#"{"ok":true,"snapshotId":"snap_1","resumed":true,"seed":9001,"rolloutIndex":3,"resumeContext":{"mode":"pure_fork"}}"#,
@@ -486,9 +511,13 @@ mod tests {
             PreStepDecision::Reconfigure {
                 seed: Some(9001),
                 inject_user_message: None,
+                reset_wall_clock: true,
             }
         );
-        assert_eq!(plugin2.state.lock().unwrap().tree_depth, 1);
+        assert_eq!(
+            plugin2.states.lock().unwrap().get(&ctx.session_id).map(|s| s.tree_depth).unwrap_or(0),
+            1
+        );
 
         // Step 5 in resumed fork: tree_depth == max_tree_depth (1) -> no nested snapshot
         let u5 = StepUsageContext { steps_taken: 5, ..Default::default() };
@@ -496,7 +525,10 @@ mod tests {
             plugin2.before_step(&ctx, &mut msgs, &u5).await.unwrap(),
             PreStepDecision::Continue
         );
-        assert_eq!(plugin2.state.lock().unwrap().snapshots_taken, 0);
+        assert_eq!(
+            plugin2.states.lock().unwrap().get(&ctx.session_id).map(|s| s.snapshots_taken).unwrap_or(0),
+            0
+        );
     }
 
     #[tokio::test]
@@ -516,6 +548,6 @@ mod tests {
             plugin.before_step(&ctx, &mut msgs, &u2).await.unwrap(),
             PreStepDecision::Continue
         );
-        assert!(plugin.state.lock().unwrap().disabled_by_proxy);
+        assert!(plugin.states.lock().unwrap().get(&ctx.session_id).is_some_and(|s| s.disabled_by_proxy));
     }
 }

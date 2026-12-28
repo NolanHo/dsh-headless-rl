@@ -338,7 +338,7 @@ impl AgentRunner {
         user_prompt: Option<&str>,
         mut cancel: tokio::sync::watch::Receiver<bool>,
     ) -> Result<VerlTrajectoryRecord> {
-        let started = Instant::now();
+        let mut started = Instant::now();
         std::fs::create_dir_all(&config.scratch_dir)?;
 
         let mut log_writer = match &config.session_log_path {
@@ -408,6 +408,7 @@ impl AgentRunner {
         let mut cumulative_usage = TokenUsage::default();
         let mut last_step_usage: Option<TokenUsage> = None;
         let mut upstream_retry_wait_ms: u64 = 0;
+        let mut snapshot_wait_ms: u64 = 0;
         let mut step_traces: Vec<StepTokenTrace> = Vec::new();
         let mut steps_taken: u32 = 0;
         let mut tool_calls_count: u32 = 0;
@@ -419,14 +420,15 @@ impl AgentRunner {
                 stop_reason = RolloutStopReason::Cancelled;
                 break;
             }
-            // Hard wall-clock (excluding upstream retry waits), step, and token budget checks.
+            // Hard wall-clock (excluding upstream retry and snapshot waits), step, and token budget checks.
             // A value of 0 disables that specific cap (unlimited).
             if config.budget.max_steps > 0 && steps_taken >= config.budget.max_steps {
                 stop_reason = RolloutStopReason::MaxSteps;
                 break;
             }
-            let active_wall_ms =
-                (started.elapsed().as_millis() as u64).saturating_sub(upstream_retry_wait_ms);
+            let active_wall_ms = (started.elapsed().as_millis() as u64)
+                .saturating_sub(upstream_retry_wait_ms)
+                .saturating_sub(snapshot_wait_ms);
             if config.budget.max_wall_ms > 0 && active_wall_ms >= config.budget.max_wall_ms {
                 stop_reason = RolloutStopReason::Timeout;
                 break;
@@ -453,10 +455,15 @@ impl AgentRunner {
             // Pre-step hooks (observation-pack, micro-compact, economic compaction, thrash-guard, etc.)
             let mut early_stop: Option<RolloutStopReason> = None;
             for hook in &self.registry.pre_step_hooks {
-                match hook
+                let hook_t0 = Instant::now();
+                let decision = hook
                     .before_step(&ctx, &mut messages, &usage_ctx)
-                    .await?
-                {
+                    .await?;
+                if hook.id() == "turn_snapshot" {
+                    snapshot_wait_ms =
+                        snapshot_wait_ms.saturating_add(hook_t0.elapsed().as_millis() as u64);
+                }
+                match decision {
                     PreStepDecision::Continue => {}
                     PreStepDecision::InjectUserMessage(text) => {
                         if config.clear_thinking_on_new_turn {
@@ -476,7 +483,18 @@ impl AgentRunner {
                     PreStepDecision::Reconfigure {
                         seed,
                         inject_user_message,
+                        reset_wall_clock,
                     } => {
+                        if reset_wall_clock {
+                            started = Instant::now();
+                            upstream_retry_wait_ms = 0;
+                            snapshot_wait_ms = 0;
+                            emit(
+                                "plugin:rl/wall-clock-reset",
+                                json!({ "hook": hook.id(), "step": steps_taken }),
+                                true,
+                            )?;
+                        }
                         if let Some(new_seed) = seed {
                             config.seed = Some(new_seed);
                             emit(
@@ -507,6 +525,7 @@ impl AgentRunner {
                             json!({ "hook": hook.id(), "reason": reason }),
                             true,
                         )?;
+                        steps_taken = steps_taken.saturating_sub(1);
                         early_stop = Some(stop_kind);
                         break;
                     }

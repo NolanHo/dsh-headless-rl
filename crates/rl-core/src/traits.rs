@@ -56,11 +56,12 @@ pub enum PreToolDecision {
 pub enum PreStepDecision {
     Continue,
     InjectUserMessage(String),
-    /// Hot-rebind runtime sampling seed (e.g. after E2B MicroVM snapshot fork resume)
-    /// and optionally inject a continuation user message.
+    /// Hot-rebind runtime sampling seed (e.g. after E2B MicroVM snapshot fork resume),
+    /// optionally inject a continuation user message, and optionally reset wall-clock budget.
     Reconfigure {
         seed: Option<u64>,
         inject_user_message: Option<String>,
+        reset_wall_clock: bool,
     },
     Stop { reason: String, stop_kind: rl_protocol::RolloutStopReason },
 }

@@ -840,6 +840,8 @@ async fn build_episode_runtime(
     ledger_path: Option<PathBuf>,
     scratch_dir: PathBuf,
     cleanup_scratch: bool,
+    snapshot_base_url: Option<String>,
+    snapshot_api_key: Option<String>,
 ) -> Result<RuntimeBundle> {
     let mut registry = PluginRegistry::new();
     let registry_handle = RegistryHandle::new();
@@ -911,6 +913,12 @@ async fn build_episode_runtime(
         resolve_adaptive_handoff_ratio(handoff_adaptive_budget_ratio, ptc_mode);
     ta_cfg.compaction.adaptive_min_context_tokens = handoff_adaptive_min_ctx_tokens;
     switches.apply_to_tier_a(&mut ta_cfg);
+    let turn_snapshot_cfg = if ta_cfg.enable_turn_snapshot {
+        ta_cfg.enable_turn_snapshot = false;
+        Some(ta_cfg.turn_snapshot.clone())
+    } else {
+        None
+    };
     let todos = builtin.todos.clone();
     let todo_provider = Arc::new(move || todos.snapshot_lines());
     register_tier_a_with_economic_gate(
@@ -951,6 +959,19 @@ async fn build_episode_runtime(
     tb_cfg.stuck_escalation.diagnoser_model = stuck_escalation_model;
     switches.apply_to_tier_b(&mut tb_cfg);
     let tier_b = Some(register_tier_b(&mut registry, registry_handle.clone(), tb_cfg).await?);
+
+    // Register turn_snapshot strictly AFTER all Tier A & Tier B pre_step hooks (including
+    // StuckEscalationPlugin) so snapshots capture final pre-LLM state and never fire on early stop.
+    // Endpoint credentials stay isolated inside TurnSnapshotConfig (never exposed to ToolContext.env).
+    if let Some(mut ts_cfg) = turn_snapshot_cfg {
+        if ts_cfg.base_url.as_deref().map(str::trim).unwrap_or("").is_empty() {
+            ts_cfg.base_url = snapshot_base_url.filter(|s| !s.trim().is_empty());
+        }
+        if ts_cfg.api_key.as_deref().map(str::trim).unwrap_or("").is_empty() {
+            ts_cfg.api_key = snapshot_api_key.filter(|s| !s.trim().is_empty());
+        }
+        registry.register_pre_step(Arc::new(rl_plugins::TurnSnapshotPlugin::new(ts_cfg)));
+    }
 
     let registry = Arc::new(registry);
     registry_handle.bind(&registry);
@@ -1218,6 +1239,8 @@ async fn handle_rpc_request(
                     defaults.ledger_path.clone(),
                     scratch_dir.clone(),
                     true,
+                    Some(base_url.to_string()),
+                    Some(api_key.to_string()),
                 )
                 .await?;
 
@@ -1580,6 +1603,8 @@ async fn main() -> Result<()> {
                 endpoint.ledger_path,
                 scratch.clone(),
                 cleanup_scratch,
+                Some(endpoint.base_url.clone()),
+                Some(endpoint.api_key.clone()),
             )
             .await?;
 
@@ -1782,6 +1807,8 @@ async fn main() -> Result<()> {
                         ep.ledger_path.clone(),
                         scratch.clone(),
                         true,
+                        Some(ep.base_url.clone()),
+                        Some(ep.api_key.clone()),
                     )
                     .await?;
 
@@ -1968,6 +1995,8 @@ async fn main() -> Result<()> {
                         ep.ledger_path.clone(),
                         scratch.clone(),
                         true,
+                        Some(ep.base_url.clone()),
+                        Some(ep.api_key.clone()),
                     )
                     .await?;
 
