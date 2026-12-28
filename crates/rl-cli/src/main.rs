@@ -154,6 +154,20 @@ struct SharedEndpointArgs {
     #[arg(long, env = "DSH_RL_HANDOFF_MODE", default_value = "structured")]
     handoff_mode: String,
 
+    /// Token budget of verbatim recent conversation tail retained across each Agent Handoff
+    /// (default: 160000, matching `dsh/ptc-v0.3`'s 16% tail on a 1M context window; `0` = legacy
+    /// message-count only). Automatically clamped to `<= min(active_ctx, trigger) / 2`.
+    #[arg(long, env = "DSH_RL_HANDOFF_RETAIN_TOKENS", default_value_t = 160_000)]
+    handoff_retain_tokens: u64,
+
+    /// Optional context-window fraction for retained recent tail when `--handoff-retain-tokens` is unset.
+    #[arg(long, env = "DSH_RL_HANDOFF_RETAIN_RATIO")]
+    handoff_retain_ratio: Option<f64>,
+
+    /// Disable warm KV-cache prefix replay during the handoff summary call (use standalone flattened transcript instead).
+    #[arg(long, env = "DSH_RL_NO_HANDOFF_CACHE_PRIORITY", default_value_t = false)]
+    no_handoff_cache_priority: bool,
+
     /// Optional cumulative token-budget milestone ratio triggering adaptive O(N^2)-preventing
     /// handoffs (e.g. `0.25` triggers at 25%/50%/75% of `max_total_tokens` when active context
     /// exceeds `--handoff-adaptive-min-ctx-tokens`).
@@ -810,6 +824,9 @@ async fn build_episode_runtime(
     goal_max_rounds: u32,
     handoff_trigger_tokens: Option<u64>,
     handoff_mode: HandoffMode,
+    handoff_retain_tokens: Option<u64>,
+    handoff_retain_ratio: Option<f64>,
+    handoff_cache_priority: bool,
     handoff_adaptive_budget_ratio: Option<f64>,
     handoff_adaptive_min_ctx_tokens: u64,
     closed_book_mode: bool,
@@ -909,6 +926,9 @@ async fn build_episode_runtime(
     }
     ta_cfg.compaction.trigger_tokens = handoff_trigger_tokens;
     ta_cfg.compaction.mode = handoff_mode;
+    ta_cfg.compaction.retain_recent_tokens = handoff_retain_tokens;
+    ta_cfg.compaction.retain_ratio = handoff_retain_ratio;
+    ta_cfg.compaction.cache_priority = handoff_cache_priority;
     ta_cfg.compaction.adaptive_budget_ratio =
         resolve_adaptive_handoff_ratio(handoff_adaptive_budget_ratio, ptc_mode);
     ta_cfg.compaction.adaptive_min_context_tokens = handoff_adaptive_min_ctx_tokens;
@@ -1201,6 +1221,15 @@ async fn handle_rpc_request(
                             .unwrap_or(defaults.handoff_trigger_tokens),
                     ),
                     parsed_handoff_mode,
+                    if defaults.handoff_retain_ratio.is_some()
+                        && defaults.handoff_retain_tokens == 160_000
+                    {
+                        None
+                    } else {
+                        Some(defaults.handoff_retain_tokens)
+                    },
+                    defaults.handoff_retain_ratio,
+                    !defaults.no_handoff_cache_priority,
                     defaults.handoff_adaptive_budget_ratio,
                     defaults.handoff_adaptive_min_ctx_tokens,
                     params.closed_book_mode.unwrap_or(defaults.closed_book_mode),
@@ -1565,6 +1594,15 @@ async fn main() -> Result<()> {
                 goal_max_rounds,
                 Some(endpoint.handoff_trigger_tokens),
                 parsed_handoff_mode,
+                if endpoint.handoff_retain_ratio.is_some()
+                    && endpoint.handoff_retain_tokens == 160_000
+                {
+                    None
+                } else {
+                    Some(endpoint.handoff_retain_tokens)
+                },
+                endpoint.handoff_retain_ratio,
+                !endpoint.no_handoff_cache_priority,
                 endpoint.handoff_adaptive_budget_ratio,
                 endpoint.handoff_adaptive_min_ctx_tokens,
                 endpoint.closed_book_mode,
@@ -1769,6 +1807,13 @@ async fn main() -> Result<()> {
                         8,
                         Some(ep.handoff_trigger_tokens),
                         parsed_handoff_mode,
+                        if ep.handoff_retain_ratio.is_some() && ep.handoff_retain_tokens == 160_000 {
+                            None
+                        } else {
+                            Some(ep.handoff_retain_tokens)
+                        },
+                        ep.handoff_retain_ratio,
+                        !ep.no_handoff_cache_priority,
                         ep.handoff_adaptive_budget_ratio,
                         ep.handoff_adaptive_min_ctx_tokens,
                         ep.closed_book_mode,
@@ -1957,6 +2002,13 @@ async fn main() -> Result<()> {
                         8,
                         Some(ep.handoff_trigger_tokens),
                         parsed_handoff_mode,
+                        if ep.handoff_retain_ratio.is_some() && ep.handoff_retain_tokens == 160_000 {
+                            None
+                        } else {
+                            Some(ep.handoff_retain_tokens)
+                        },
+                        ep.handoff_retain_ratio,
+                        !ep.no_handoff_cache_priority,
                         ep.handoff_adaptive_budget_ratio,
                         ep.handoff_adaptive_min_ctx_tokens,
                         ep.closed_book_mode,

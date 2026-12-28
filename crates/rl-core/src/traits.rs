@@ -88,6 +88,9 @@ pub struct StepUsageContext {
     pub max_steps: u32,
     /// Hard maximum cumulative token budget for this rollout (`0` if unbounded).
     pub max_total_tokens: u64,
+    /// Active tool schemas sent to the model on this step (enables KV-cache-warm handoff replay).
+    #[serde(default)]
+    pub active_tools: Vec<ToolDefinition>,
 }
 
 /// Hook invoked before each LLM step (can compact/prune messages, inject nudges, or early-stop).
