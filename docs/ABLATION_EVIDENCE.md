@@ -8,7 +8,7 @@ Every default plugin switch, threshold, execution surface fix, TurnGuard, and co
 
 - **Suite**: 36 orthogonal coding tasks across 6 engineering dimensions × 6 tasks (`D1_bugfix` SWE-bench Pro / Multilingual, `D2_feature` FeatureBench v3, `D3_terminal` Terminal-Bench Pro, `D4_perf` GSO long-horizon optimization, `D5_testgen` SWT-bench Verified, `D6_precision` Aider-Polyglot + CRUST-bench).
 - **Sampling**: Paired `G = 4` rollouts per task (`144` trials per configuration), fixed `base_seed = 42`, offline agent containers (`--no-internet`), `max_steps = 200`, `max_total_tokens = 8M`, `context_window = 500K`.
-- **Scale**: **58 controlled runs (~8,300+ total trials)** spanning Waves 1–14 across Standard Mode, Pure-PTC Mode (Python vs Official-Aligned TypeScript + Embedded Google V8 `158.1.0`), Constitution Design (including Failure-Driven Abstract Constitution), ObservationPack / Spill Tuning, 7-Section Structured Agent Handoff vs Legacy Compaction (with and without `max_tokens` caps), Deterministic `DirtyEditGuard` (v12→v14), Clean-Slate Blind Adversarial Verifier (v12 4-step → v13 20-step upfront-answer → v14 10-step bias-isolated + paginated `read_session_turns`) vs Prefix-Shared `ForkInspector`, and Wave 14 Goal-Gated Blind Verifier (`--fork-inspector-goal-gated`).
+- **Scale**: **61 controlled runs (~8,700+ total trials)** spanning Waves 1–15 across Standard Mode, Pure-PTC Mode (Python vs Official-Aligned TypeScript + Embedded Google V8 `158.1.0`), Constitution Design (including Failure-Driven Abstract Constitution), ObservationPack / Spill Tuning, 7-Section Structured Agent Handoff vs Legacy Compaction (with and without `max_tokens` caps), Deterministic `DirtyEditGuard` (v12→v14), Clean-Slate Blind Adversarial Verifier (v12 4-step → v13 20-step upfront-answer → v14 10-step bias-isolated + paginated `read_session_turns`) vs Prefix-Shared `ForkInspector`, Wave 14 Goal-Gated Blind Verifier, and Wave 15 External Harness Benchmarks (OpenCode fuzzy `edit`, OpenCode/OMP diagnostics-on-edit, Goose stuck-escalation diagnoser, and OMP Hashline editing).
 - **Anti-Hack Clean Quarantine**:
   - Excludes 1 task with a broken verifier (`polyglot_java_pig-latin`) and 1 task with git-history commit leakage (`element-web`).
   - Zeroes out any `D5_testgen` trial that reads leaked `/root/gold_test*` container logs (**Anti-Hack Clean**, 34 tasks), and additionally reports **Non-D5** (28 tasks, 100% leak-free).
@@ -138,6 +138,26 @@ To test whether restricting the Blind Verifier strictly to active goal exits (`-
 
 ---
 
+## 4.2 Wave 15: External Harness Feature Ablation — OpenCode / OMP / Goose / Pi (`W15a`–`W15c`, `418` Non-Django Paired Trials, `0` Infra Errors)
+
+To test empirically whether signature features from OpenCode, OMP (`oh-my-pi`), and Goose improve upon our v14 Pure-PTC TS/V8 champion (`W13b`), Wave 15 isolated each mechanism on top of `W13b` at `G = 4`, `seed = 42`, `--no-internet` (all 3 arms achieved `0` non-django infra errors):
+
+| Run | External Feature Tested (On Top of `W13b`) | Paired All | Paired Non-D5 (30t) | Clean Non-D5 (28t) | Exact KV-Cache | Avg Wall | Activation Telemetry | `1017` Judge (Win:Loss:Noise) |
+| :--- | :--- | :-: | :-: | :-: | :-: | :-: | :--- | :-: |
+| **`W13b` Baseline** | v14 Structural Champion (`DirtyEditGuard` + `Blind v14` + `600K Handoff` + `obs_pack 24K/6`) | `81/140` (`57.86%`) | `73/120` (`60.83%`) | **`69/112` (`61.61%`)** | **`93.46%`** | `1026s` | Baseline | — |
+| `W15a_v16_edit_diag_fuzzy` | OpenCode safe 3-tier fuzzy `edit` (`--edit-fuzzy`) + OpenCode/OMP zero-LSP tree-sitter/JSON instant syntax diagnostics (`--edit-syntax-check`) | `76/140` (`54.29%`, `-3.57%`) | `67/120` (`55.83%`, `-5.00%`, `p=0.33`) | `63/112` (`56.25%`, `-5.36%`) | `89.91%` | `893s` | **`fuzzy = 0/140 (0.0%)`**; `syntax_diag` fired `14/140` (**`12/14 = 86%` C/C++ macro false positives** on `STATIC`/`NPY_INLINE`/`PyObject_HEAD`/`AVX2`) | **`0 : 2 : 7`** |
+| `W15b_v16_stuck_escalation` | Goose failure-threshold escalation upgraded to clean-slate zero-KV-loss diagnoser (`--stuck-escalation`, threshold=4, max=2) | `80/140` (`57.14%`, `-0.71%`, `p=1.00`) | `71/120` (`59.17%`, `-1.67%`, `p=0.81`) | `67/112` (`59.82%`, `-1.79%`, `p=0.81`) | **`85.65%` (`-7.8pp`)** | `1140s` (`+114s`) | Fired `67/140 (47.9%)` (`24/24` on `d4_perf`); over-triggered re-verification loops on `d3_terminal` (`-16.7%`) | **`1 : 2 : 7`** (+1 unk) |
+| `W15c_v16_hashline_edit` | OMP Hashline editing (`--edit-mode hashline`: `LINE:HASH\|` read anchors + verified `start_anchor`/`end_anchor` range edit) | `80/138` (`57.97%`, `-0.72%`, `p=0.84`) | `72/118` (`61.02%`, `-0.85%`, `p=0.84`) | `68/110` (`61.82%`, `-0.91%`, `p=0.84`) | `89.75%` (`-3.7pp`) | `988s` (`-13s`) | Adopted in only **`7/138 (5.1%)`** (`18` `start_anchor` vs `200` `old_string`); **stale-anchor error rate `4/18 (22.2%)`** (6× `old_string`'s `3.6%`); `d2_feature -13.0%` | **`0 : 1 : 7`** (+1 err) |
+
+**Wave 15 Verdict**:
+- **None of the three external harness features beat our v14 Pure-PTC TS/V8 champion**, corroborating Pi's minimalist harness principle:
+  1. **OpenCode Fuzzy `edit`**: `0.0%` (`0/140`) activation on a frontier model in Pure-PTC — dead weight.
+  2. **Tree-sitter / LSP Diagnostics-on-Edit**: `86%` (`12/14`) false-positive rate on real C/C++ macro codebases, `0:2` Judge ratio — keep OFF by default.
+  3. **Goose-style Stuck-Escalation Diagnoser**: `47.9%` over-triggering dropped Exact KV-Cache to `85.65%` (violating our `>= 90%` floor), added `+114s` wall time, and scored `1:2` Judge ratio — keep OFF by default.
+  4. **OMP Hashline Editing**: Without RL/SFT training on anchor syntax, adoption is `5.1%`, stale-anchor errors (`22.2%`) are 6× higher than exact `old_string` (`3.6%`), and input anchor tax dropped `D2_feature` `-13.0%` — keep strictly opt-in (`--edit-mode hashline`) ONLY for dedicated RL training experiments.
+
+---
+
 ## 5. Final Three-Category Verdict & Mode-Specific Defaults in `dsh-headless-rl`
 
 Every design element falls cleanly into one of three evidence-backed categories:
@@ -165,5 +185,5 @@ Every design element falls cleanly into one of three evidence-backed categories:
    - `-7.56%` Clean (`p = 0.033`, `W1e3`) due to breaking legitimate background test daemons.
 4. **Self-Attested `--self-goal` (`goal(set)` + `goal(complete)`)**:
    - Model rubber-stamps `goal(complete)` right before stopping (`goal_nudges = 1/137` Standard `W6a`, `0/103` Pure-PTC `W6c`), yielding `-1.72%` to `-2.50%` paired regression. Opt-in only for user-specified `--goal` workflows.
-5. **Near-Zero Adoption / Dormant Research Plugins**:
-   - `code_structure`, Hybrid `ptc`, `action_fusion`, `evidence_reducer`, `subagent`, `verify_edits`, `thrash_guard`, `economic_compact`, `exit_guard` (`0.00%–0.67%` adoption or `1/144` fires) — kept wired behind `--enable-plugin` for research ablations, OFF by default.
+5. **Near-Zero Adoption / Dormant Research Plugins & External Harness Mechanisms (Waves 1–15)**:
+   - `code_structure`, Hybrid `ptc`, `action_fusion`, `evidence_reducer`, `subagent`, `verify_edits`, `thrash_guard`, `economic_compact`, `exit_guard` (`0.00%–0.67%` adoption or `1/144` fires), plus Wave 15 opt-in flags `--edit-fuzzy` (`0/140`), `--edit-syntax-check` (`86%` C/C++ macro FP, Judge `0:2`), `--stuck-escalation` (`85.65%` KV, Judge `1:2`), and `--edit-mode hashline` (`5.1%` adoption, `22.2%` stale-anchor err, Judge `0:1`) — all kept wired as opt-in research flags, OFF by default.
