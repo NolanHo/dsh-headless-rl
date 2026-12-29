@@ -158,6 +158,25 @@ To test empirically whether signature features from OpenCode, OMP (`oh-my-pi`), 
 
 ---
 
+## 4.3 Wave 16: Long-Horizon TB4.1-50 Head-to-Head — 160K Token-Budgeted Tail + Warm KV-Cache Prefix Handoff (`300` Paired Trials, `0` Infra Errors)
+
+On the ultra-long-horizon `TB4.1-50` benchmark (`50` tasks × `2` attempts = `100` trials per arm, `DeepSeek-V4.1-Flash`, `reasoning_effort = max`, `seed = 42`, `--no-internet`, `context_window = 1M`, `max_steps = 2000`, unbounded `max_total_tokens = 0`), we benchmarked our pure-static Rust+V8 harness directly against the reference Node `0.4.0-rc.1` PTC harness (`ptc-v0.3`) and isolated a major long-horizon handoff bottleneck:
+
+| Harness Variant | `avg@2` (100 Trials) | `pass@2` (50 Tasks) | Mean / Med Reqs | Total Input / Output Tokens | Mean KV-Cache | 600K-Handoff Subgroup |
+| :--- | :-: | :-: | :-: | :-: | :-: | :-: |
+| Reference Node `ptc-v0.3` (`0.4.0-rc.1`) | `49/100` (`49.0%`) | `28/50` (`56.0%`) | `139.3` / `74` | `2.89B` / `33.7M` | — | `85.7%` |
+| `dsh-headless-rl` v14 (`keep_recent_messages=10`, cold transcript handoff) | `48/100` (`48.0%`) | `30/50` (`60.0%`) | `184.3` / `101` | `3.96B` / `39.2M` | `95.74%` | `57.9%` (`11/19`, `-21.1pp` vs ref) |
+| **`dsh-headless-rl` v15 (`--handoff-retain-tokens 160000` + warm KV-cache prefix replay)** | **`52/100` (`52.0%`)** | **`30/50` (`60.0%`)** | **`155.2` / `86`** | **`3.54B` / `32.4M`** | **`95.87%`** | **`85.7%` (`12/14`; `12/12` solvable)** |
+
+**Key Findings**:
+1. **Why v14 trailed on `>=600K` tasks (`57.9%` vs `78.9%`)**: Keeping only `keep_recent_messages = 10` collapsed `600K` active context down to `12K–31K` (`~2–5%` retained), and the cold flattened transcript truncated PTC tool arguments at `600` chars. On the 5 heavy trials lost to the reference harness (`freecad-platform-drawing#1`, `interleaved-vigenere#1`, `rs-archive-clone#0`, `shadow-relay#1`, `uefi-bootkit#1`), the agent lost active debugging state and spun for `352–579` requests.
+2. **Impact of 160K Token-Budgeted Tail + Warm KV-Cache Prefix Replay (v15)**:
+   - Calibrating per-message token estimates against server-reported `input_tokens`, retaining a **`160K`** verbatim tail with balanced `tool_call`/`tool_result` boundary preservation, and replaying `messages[..split_idx]` + active tools verbatim during the unbounded 7-Section Handoff call flipped **all `5/5` (`100%`)** previously lost 600K-handoff trials from `failed` to `passed` while cutting requests `-15.8%` (`184.3 → 155.2`), output tokens `-17.2%` (`39.2M → 32.4M`, lower than reference Node `33.7M`), and input tokens `-10.7%`.
+   - Also solved `layout-config-recreation#1` (where both reference Node `ptc-v0.3` and v14 scored `0/2`), bringing final score to **`52.0%` (`+3.0pp` over reference Node `ptc-v0.3`, `+4.0pp` over v14; `pass@2 = 60.0%` vs `56.0%`; `2:0` clean 2-0 task sweeps)**.
+   - Enabled by default (`--handoff-retain-tokens 160000`, `cache_priority = true`, `--max-total-tokens 0` unlimited).
+
+---
+
 ## 5. Final Three-Category Verdict & Mode-Specific Defaults in `dsh-headless-rl`
 
 Every design element falls cleanly into one of three evidence-backed categories:
@@ -169,8 +188,8 @@ Every design element falls cleanly into one of three evidence-backed categories:
    - Host state machine + `git diff` fingerprint preventing unverified post-edit exits at `0` LLM cost and `0` KV-cache loss (`W11b`: `56.25%` RAW / `53.68%` Clean / **`60.71%` Non-D5**, `22.9%` block rate, `66.7%` pass, `0` Judge regressions).
 3. **Clean-Slate Adversarial Verifier v14 with Bias-Isolated Code Mode & Paginated History Tool (`--fork-inspector-mode blind`, default ON in Pure-PTC)**:
    - Starts clean with a compact `<SESSION_TURN_INDEX>` and cold host-collected `<WORKSPACE_GROUND_TRUTH>`, **withholding the agent's final summary upfront on code tasks (Type A)** to eliminate confirmation bias while **including `<UNTRUSTED_AGENT_FINAL_ANSWER>` upfront for pure text Q&A / empty-workspace tasks (Type B)**, and exposing an inspector-only read-only **`read_session_turns`** tool (`before`/`after` human-style scrolling, `limit`, `indices`, `start`/`end`, `roles`, `query`, `include_tool_calls`) so the verifier pulls any `user` or `assistant` spec/plan turn on demand; up to `10` read-only tool rounds with early-stop discipline (`--fork-inspector-max-steps 10`), mandatory final verdict-only turn (`tools: []`), unbounded output (`max_tokens: None`), and `360s` timeout (`W13a`: **#1 all-time `59.72%` RAW / `57.35%` Clean / `63.39%` Non-D5**, `96.78%` KV, `5/5` genuine reject precision).
-4. **7-Section Structured Agent Handoff (`HandoffPlugin`, `600K` hard ceiling + unbounded output `max_tokens: None` + Pure-PTC adaptive `0.25/55K` trigger)**:
-   - Replaces lossy compaction (`W10c`: **`+6.25%` Non-D5 / `+4.42%` Clean / `+20.8%` `D4_perf`** vs Legacy Compact, `Det_fallback` reduced `49.1% → 3.3%`, `-39%` `max_tokens` deaths). Default `600K` single-turn hard ceiling preserves full raw history on normal tasks while adaptive budget-slope milestones (`25%/50%/75%` when active context `>= 55K`) break $O(N^2)$ token exhaustion on long-horizon tasks (`KV >= 92.9%`).
+4. **7-Section Structured Agent Handoff (`HandoffPlugin`, `600K` hard ceiling + `160K` token-budgeted verbatim tail + warm KV-cache prefix replay + unbounded output `max_tokens: None`)**:
+   - Replaces lossy compaction (`W10c`: **`+6.25%` Non-D5 / `+4.42%` Clean / `+20.8%` `D4_perf`** vs Legacy Compact, `Det_fallback` reduced `49.1% → 3.3%`, `-39%` `max_tokens` deaths). Wave 16 (`TB4.1-50`, `300` trials) added calibrated **`160K` recent-tail retention** (with balanced `tool_call`/`tool_result` cuts) and **warm KV-cache prefix replay** (`messages[..split_idx]` + active tools), flipping `5/5` lost 600K-handoff trials, cutting output tokens `-17.2%`, and pushing `TB4.1-50` to **`52.0%` (`+3.0pp` vs reference Node `ptc-v0.3`, `+4.0pp` vs v14; `95.87%` KV cache)**. Default `--max-total-tokens 0` (unlimited) prevents premature mid-task truncation on long-horizon runs.
 5. **`observation_pack` (`24 KiB / 6`) + `spill_policy` (`64 KiB`) + Safe `admission` (`block_detached_process = false`, `closed_book_mode = false`)**:
    - Proven standalone Standard winner (`W2a`: `+8.93%` Non-D5, `p = 0.014`, Judge `4:0`) and balanced exploration folding ceiling without over-folding active code edits.
 6. **Standard-Mode Static Constitution (`kagari`, 7-section) — Default ON in `--ptc-mode off` ONLY**:
