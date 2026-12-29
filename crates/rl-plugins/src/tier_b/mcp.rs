@@ -20,8 +20,8 @@ use rl_protocol::{ToolDefinition, ToolResult};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
-use tokio::sync::{Mutex, RwLock};
+use tokio::process::{Child, ChildStdin, Command};
+use tokio::sync::{Mutex, RwLock, oneshot};
 
 const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 const STDERR_CAPTURE_LIMIT: usize = 4096;
@@ -89,11 +89,29 @@ pub struct McpCallResult {
     pub raw: Value,
 }
 
-struct StdioState {
-    child: Child,
-    stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+type PendingMap = Arc<StdMutex<HashMap<u64, oneshot::Sender<std::result::Result<Value, String>>>>>;
+
+struct StdioTransport {
+    child: Mutex<Child>,
+    stdin: Mutex<ChildStdin>,
+    pending: PendingMap,
+    closed_reason: Arc<StdMutex<Option<String>>>,
     stderr_tail: Arc<StdMutex<String>>,
+    reader_handle: tokio::task::JoinHandle<()>,
+}
+
+/// Drops an abandoned pending request entry if the caller times out or is cancelled.
+struct PendingGuard {
+    id: u64,
+    pending: PendingMap,
+}
+
+impl Drop for PendingGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.pending.lock() {
+            map.remove(&self.id);
+        }
+    }
 }
 
 struct HttpState {
@@ -104,7 +122,7 @@ struct HttpState {
 }
 
 enum ClientTransport {
-    Stdio(Box<Mutex<StdioState>>),
+    Stdio(Box<StdioTransport>),
     Http(HttpState),
 }
 
@@ -166,12 +184,79 @@ impl McpClient {
                     }
                 });
 
-                ClientTransport::Stdio(Box::new(Mutex::new(StdioState {
-                    child,
-                    stdin,
-                    stdout: BufReader::new(stdout),
+                let pending: PendingMap = Arc::new(StdMutex::new(HashMap::new()));
+                let closed_reason: Arc<StdMutex<Option<String>>> = Arc::new(StdMutex::new(None));
+
+                let reader_pending = pending.clone();
+                let reader_closed = closed_reason.clone();
+                let reader_stderr = stderr_tail.clone();
+                let reader_server_name = config.name.clone();
+                let reader_handle = tokio::spawn(async move {
+                    let mut reader = BufReader::new(stdout);
+                    let mut buf = String::new();
+                    let exit_msg = loop {
+                        buf.clear();
+                        match reader.read_line(&mut buf).await {
+                            Ok(0) => {
+                                let err_tail = reader_stderr
+                                    .lock()
+                                    .map(|g| g.trim().to_string())
+                                    .unwrap_or_default();
+                                if err_tail.is_empty() {
+                                    break format!(
+                                        "MCP stdio server `{reader_server_name}` closed stdout"
+                                    );
+                                }
+                                break format!(
+                                    "MCP stdio server `{reader_server_name}` closed stdout (stderr: {err_tail})"
+                                );
+                            }
+                            Ok(_) => {
+                                let trimmed = buf.trim();
+                                if trimmed.is_empty() {
+                                    continue;
+                                }
+                                let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+                                    // Skip non-JSON log noise printed to stdout.
+                                    continue;
+                                };
+                                if let Some(resp_id) = extract_response_id(&val) {
+                                    let tx = reader_pending
+                                        .lock()
+                                        .ok()
+                                        .and_then(|mut map| map.remove(&resp_id));
+                                    if let Some(tx) = tx {
+                                        let _ = tx.send(Ok(val));
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                break format!(
+                                    "MCP stdio server `{reader_server_name}` stdout read error: {err}"
+                                );
+                            }
+                        }
+                    };
+                    if let Ok(mut guard) = reader_closed.lock()
+                        && guard.is_none()
+                    {
+                        *guard = Some(exit_msg.clone());
+                    }
+                    if let Ok(mut map) = reader_pending.lock() {
+                        for (_, tx) in map.drain() {
+                            let _ = tx.send(Err(exit_msg.clone()));
+                        }
+                    }
+                });
+
+                ClientTransport::Stdio(Box::new(StdioTransport {
+                    child: Mutex::new(child),
+                    stdin: Mutex::new(stdin),
+                    pending,
+                    closed_reason,
                     stderr_tail,
-                })))
+                    reader_handle,
+                }))
             }
             McpTransport::Http { url, headers } => {
                 let mut header_map = HeaderMap::new();
@@ -314,10 +399,24 @@ impl McpClient {
 
     /// Terminate the underlying stdio child process if this client uses stdio transport.
     pub async fn close(&self) {
-        if let ClientTransport::Stdio(mutex) = &self.transport {
-            let mut state = mutex.lock().await;
-            let _ = state.child.kill().await;
-            let _ = state.child.wait().await;
+        if let ClientTransport::Stdio(stdio) = &self.transport {
+            stdio.reader_handle.abort();
+            if let Ok(mut guard) = stdio.closed_reason.lock()
+                && guard.is_none()
+            {
+                *guard = Some(format!("MCP stdio server `{}` closed", self.config.name));
+            }
+            if let Ok(mut map) = stdio.pending.lock() {
+                for (_, tx) in map.drain() {
+                    let _ = tx.send(Err(format!(
+                        "MCP stdio server `{}` closed",
+                        self.config.name
+                    )));
+                }
+            }
+            let mut child = stdio.child.lock().await;
+            let _ = child.kill().await;
+            let _ = child.wait().await;
         }
     }
 
@@ -332,56 +431,91 @@ impl McpClient {
         let timeout = Duration::from_millis(self.config.timeout_ms.max(100));
 
         let response = match &self.transport {
-            ClientTransport::Stdio(mutex) => {
-                let mut state = mutex.lock().await;
+            ClientTransport::Stdio(stdio) => {
+                let (tx, rx) = oneshot::channel();
+                {
+                    let closed = stdio
+                        .closed_reason
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.clone());
+                    if let Some(reason) = closed {
+                        bail!("{reason} before handling `{method}`");
+                    }
+                    let mut map = stdio
+                        .pending
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("MCP pending map lock poisoned"))?;
+                    // Re-check closed_reason while holding pending lock to prevent a race with EOF drain.
+                    if let Some(reason) = stdio
+                        .closed_reason
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.clone())
+                    {
+                        bail!("{reason} before handling `{method}`");
+                    }
+                    map.insert(id, tx);
+                }
+                let _guard = PendingGuard {
+                    id,
+                    pending: stdio.pending.clone(),
+                };
+
                 let mut line = serde_json::to_string(&envelope)?;
                 line.push('\n');
-                state.stdin.write_all(line.as_bytes()).await?;
-                state.stdin.flush().await?;
-
-                let read_fut = async {
-                    let mut buf = String::new();
-                    loop {
-                        buf.clear();
-                        let n = state.stdout.read_line(&mut buf).await?;
-                        if n == 0 {
-                            let err_tail = state
-                                .stderr_tail
-                                .lock()
-                                .map(|g| g.trim().to_string())
-                                .unwrap_or_default();
-                            if err_tail.is_empty() {
-                                bail!(
-                                    "MCP stdio server `{}` closed stdout before responding to `{method}`",
+                {
+                    let mut stdin = stdio.stdin.lock().await;
+                    if let Err(err) = stdin.write_all(line.as_bytes()).await {
+                        let err_tail = stdio
+                            .stderr_tail
+                            .lock()
+                            .map(|g| g.trim().to_string())
+                            .unwrap_or_default();
+                        if err_tail.is_empty() {
+                            return Err(err).with_context(|| {
+                                format!(
+                                    "failed to write `{method}` to MCP stdio server `{}`",
                                     self.config.name
-                                );
-                            }
+                                )
+                            });
+                        }
+                        bail!(
+                            "failed to write `{method}` to MCP stdio server `{}`: {err} (stderr: {err_tail})",
+                            self.config.name
+                        );
+                    }
+                    stdin.flush().await?;
+                }
+
+                let recv = tokio::time::timeout(timeout, rx).await.with_context(|| {
+                    format!(
+                        "MCP stdio request `{method}` timed out after {}ms on server `{}`",
+                        self.config.timeout_ms, self.config.name
+                    )
+                })?;
+
+                match recv {
+                    Ok(Ok(val)) => val,
+                    Ok(Err(reason)) => bail!("{reason} before responding to `{method}`"),
+                    Err(_) => {
+                        let err_tail = stdio
+                            .stderr_tail
+                            .lock()
+                            .map(|g| g.trim().to_string())
+                            .unwrap_or_default();
+                        if err_tail.is_empty() {
                             bail!(
-                                "MCP stdio server `{}` closed stdout before responding to `{method}` (stderr: {err_tail})",
+                                "MCP stdio server `{}` closed before responding to `{method}`",
                                 self.config.name
                             );
                         }
-                        let trimmed = buf.trim();
-                        if trimmed.is_empty() {
-                            continue;
-                        }
-                        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
-                            // Skip non-JSON log noise printed to stdout.
-                            continue;
-                        };
-                        if response_matches_id(&val, id) {
-                            return Ok::<Value, anyhow::Error>(val);
-                        }
+                        bail!(
+                            "MCP stdio server `{}` closed before responding to `{method}` (stderr: {err_tail})",
+                            self.config.name
+                        );
                     }
-                };
-                tokio::time::timeout(timeout, read_fut)
-                    .await
-                    .with_context(|| {
-                        format!(
-                            "MCP stdio request `{method}` timed out after {}ms on server `{}`",
-                            self.config.timeout_ms, self.config.name
-                        )
-                    })??
+                }
             }
             ClientTransport::Http(http) => self.post_http(http, &envelope, Some(id)).await?,
         };
@@ -396,12 +530,12 @@ impl McpClient {
             "params": params,
         });
         match &self.transport {
-            ClientTransport::Stdio(mutex) => {
-                let mut state = mutex.lock().await;
+            ClientTransport::Stdio(stdio) => {
+                let mut stdin = stdio.stdin.lock().await;
                 let mut line = serde_json::to_string(&envelope)?;
                 line.push('\n');
-                state.stdin.write_all(line.as_bytes()).await?;
-                state.stdin.flush().await?;
+                stdin.write_all(line.as_bytes()).await?;
+                stdin.flush().await?;
                 Ok(())
             }
             ClientTransport::Http(http) => {
@@ -506,12 +640,16 @@ fn is_loopback_url(url: &str) -> bool {
         .is_ok_and(|ip| ip.is_loopback())
 }
 
-fn response_matches_id(val: &Value, expected_id: u64) -> bool {
+fn extract_response_id(val: &Value) -> Option<u64> {
     match val.get("id") {
-        Some(Value::Number(n)) => n.as_u64() == Some(expected_id),
-        Some(Value::String(s)) => s.parse::<u64>().ok() == Some(expected_id),
-        _ => false,
+        Some(Value::Number(n)) => n.as_u64(),
+        Some(Value::String(s)) => s.parse::<u64>().ok(),
+        _ => None,
     }
+}
+
+fn response_matches_id(val: &Value, expected_id: u64) -> bool {
+    extract_response_id(val) == Some(expected_id)
 }
 
 fn unwrap_jsonrpc_result(resp: &Value, method: &str) -> Result<Value> {
@@ -834,6 +972,169 @@ for line in sys.stdin:
         for client in clients {
             client.close().await;
         }
+    }
+
+    const CONCURRENT_STDIO_MCP_PY: &str = r#"
+import json, sys, threading, time
+
+write_lock = threading.Lock()
+
+def send(obj):
+    with write_lock:
+        sys.stdout.write(json.dumps(obj) + "\n")
+        sys.stdout.flush()
+
+def handle(req):
+    method = req.get("method")
+    req_id = req.get("id")
+    if method == "initialize":
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "concurrent-mcp", "version": "0.1.0"},
+            },
+        })
+    elif method == "tools/call":
+        args = req.get("params", {}).get("arguments", {})
+        delay_ms = int(args.get("delay_ms", 0))
+        label = str(args.get("label", ""))
+        if args.get("crash"):
+            sys.stderr.write("fatal-mock-crash\n")
+            sys.stderr.flush()
+            import os
+            os._exit(1)
+        time.sleep(delay_ms / 1000.0)
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "content": [{"type": "text", "text": f"done:{label}"}],
+                "isError": False,
+            },
+        })
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    if req.get("method") == "notifications/initialized":
+        continue
+    threading.Thread(target=handle, args=(req,), daemon=True).start()
+"#;
+
+    #[tokio::test]
+    async fn stdio_mcp_multiplexes_concurrent_out_of_order_requests() {
+        let cfg = McpServerConfig {
+            name: "conc".to_string(),
+            transport: McpTransport::Stdio {
+                command: "python3".to_string(),
+                args: vec![
+                    "-u".to_string(),
+                    "-c".to_string(),
+                    CONCURRENT_STDIO_MCP_PY.to_string(),
+                ],
+                env: HashMap::new(),
+                cwd: None,
+            },
+            prefix_tools: false,
+            timeout_ms: 10_000,
+        };
+        let client = Arc::new(McpClient::connect(cfg).await.unwrap());
+        let order = Arc::new(StdMutex::new(Vec::<String>::new()));
+
+        let start = std::time::Instant::now();
+        let c1 = client.clone();
+        let o1 = order.clone();
+        let f1 = tokio::spawn(async move {
+            let r = c1
+                .call_tool("sleep", json!({ "delay_ms": 350, "label": "slow" }))
+                .await
+                .unwrap();
+            o1.lock().unwrap().push(r.content.clone());
+            r.content
+        });
+        let c2 = client.clone();
+        let o2 = order.clone();
+        let f2 = tokio::spawn(async move {
+            let r = c2
+                .call_tool("sleep", json!({ "delay_ms": 30, "label": "fast" }))
+                .await
+                .unwrap();
+            o2.lock().unwrap().push(r.content.clone());
+            r.content
+        });
+        let c3 = client.clone();
+        let o3 = order.clone();
+        let f3 = tokio::spawn(async move {
+            let r = c3
+                .call_tool("sleep", json!({ "delay_ms": 150, "label": "mid" }))
+                .await
+                .unwrap();
+            o3.lock().unwrap().push(r.content.clone());
+            r.content
+        });
+
+        let (r1, r2, r3) = tokio::join!(f1, f2, f3);
+        let elapsed = start.elapsed();
+        assert_eq!(r1.unwrap(), "done:slow");
+        assert_eq!(r2.unwrap(), "done:fast");
+        assert_eq!(r3.unwrap(), "done:mid");
+        let seq = order.lock().unwrap().clone();
+        assert_eq!(
+            seq,
+            vec!["done:fast", "done:mid", "done:slow"],
+            "expected out-of-order completion under concurrent stdio multiplexing"
+        );
+        assert!(
+            elapsed < Duration::from_millis(600),
+            "expected parallel execution (<600ms), took {:?}",
+            elapsed
+        );
+        client.close().await;
+    }
+
+    #[tokio::test]
+    async fn stdio_mcp_fails_all_pending_requests_on_server_exit() {
+        let cfg = McpServerConfig {
+            name: "crasher".to_string(),
+            transport: McpTransport::Stdio {
+                command: "python3".to_string(),
+                args: vec![
+                    "-u".to_string(),
+                    "-c".to_string(),
+                    CONCURRENT_STDIO_MCP_PY.to_string(),
+                ],
+                env: HashMap::new(),
+                cwd: None,
+            },
+            prefix_tools: false,
+            timeout_ms: 10_000,
+        };
+        let client = Arc::new(McpClient::connect(cfg).await.unwrap());
+        let c1 = client.clone();
+        let f_wait = tokio::spawn(async move {
+            c1.call_tool("sleep", json!({ "delay_ms": 5000, "label": "never" }))
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let err_crash = client
+            .call_tool("sleep", json!({ "crash": true }))
+            .await
+            .unwrap_err();
+        let err_wait = f_wait.await.unwrap().unwrap_err();
+        assert!(
+            format!("{err_crash:#}").contains("closed stdout"),
+            "unexpected crash error: {err_crash:#}"
+        );
+        assert!(
+            format!("{err_wait:#}").contains("closed stdout"),
+            "pending sibling request should fail immediately on EOF: {err_wait:#}"
+        );
+        client.close().await;
     }
 
     #[test]
