@@ -18,6 +18,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::{Result, bail};
 use async_trait::async_trait;
@@ -94,6 +95,12 @@ pub struct HandoffConfig {
     pub cache_priority: bool,
     /// Optional hard output token cap for the handoff brief LLM request (`None` by default = no artificial truncation; lets the serving endpoint / thinking model use its full output limit).
     pub summary_max_tokens: Option<u32>,
+    /// Sampling temperature for the handoff brief LLM request (default: `0.6`; avoids greedy `T=0.0` repetition loops on reasoning models).
+    pub summary_temperature: f32,
+    /// Reasoning effort for the handoff brief LLM request (default: `Some("none")` so pure summarization writes the brief directly instead of trying to solve the unsolved task inside `<think>`).
+    pub summary_reasoning_effort: Option<String>,
+    /// Per-call wall-clock timeout in milliseconds for each handoff LLM attempt (default: `180_000`; paired with `stream: true` so timeouts immediately abort upstream GPU generation).
+    pub summary_timeout_ms: u64,
     /// Consecutive handoff generation failures before deterministic fallback (default: `2`).
     pub max_pressure_failures: u32,
     /// Prompt framing mode (`structured`, `no-dead-ends`, or `legacy-compact`).
@@ -120,6 +127,9 @@ impl Default for HandoffConfig {
             retain_ratio: None,
             cache_priority: true,
             summary_max_tokens: None,
+            summary_temperature: 0.6,
+            summary_reasoning_effort: Some("none".to_string()),
+            summary_timeout_ms: 180_000,
             max_pressure_failures: 2,
             mode: HandoffMode::Structured,
             adaptive_budget_ratio: None,
@@ -839,24 +849,25 @@ impl PreStepHook for HandoffPlugin {
             let mut warm_messages = Vec::with_capacity(split_idx + 1);
             warm_messages.extend_from_slice(&messages[..split_idx]);
             warm_messages.push(ChatMessage::user(directive));
+            let call_timeout = Duration::from_millis(self.config.summary_timeout_ms.max(15_000));
             let warm_req = CompletionRequest {
                 model: ctx.model.clone(),
                 messages: warm_messages,
                 tools: usage_ctx.active_tools.clone(),
-                temperature: Some(0.0),
+                temperature: Some(self.config.summary_temperature),
                 top_p: None,
                 max_tokens: self.config.summary_max_tokens,
                 seed: None,
-                reasoning_effort: None,
-                stream: false,
+                reasoning_effort: self.config.summary_reasoning_effort.clone(),
+                stream: true,
                 logprobs: false,
                 top_logprobs: None,
                 return_token_ids: false,
                 prompt_token_ids: None,
                 extra_body: serde_json::Map::new(),
             };
-            match ctx.llm.complete(&warm_req).await {
-                Ok(resp) => {
+            match tokio::time::timeout(call_timeout, ctx.llm.complete(&warm_req)).await {
+                Ok(Ok(resp)) => {
                     let text = resp.content.unwrap_or_default().trim().to_string();
                     if !text.is_empty() && resp.tool_calls.is_empty() {
                         llm_result = Some(Ok(text));
@@ -868,10 +879,16 @@ impl PreStepHook for HandoffPlugin {
                         );
                     }
                 }
-                Err(err) => {
+                Ok(Err(err)) => {
                     warn!(
                         error = %err,
                         "warm-prefix handoff call failed; falling back to standalone transcript handoff"
+                    );
+                }
+                Err(_) => {
+                    warn!(
+                        timeout_ms = call_timeout.as_millis() as u64,
+                        "warm-prefix handoff call timed out; falling back to standalone transcript handoff"
                     );
                 }
             }
@@ -880,6 +897,7 @@ impl PreStepHook for HandoffPlugin {
         let outcome = match llm_result {
             Some(res) => res,
             None => {
+                let call_timeout = Duration::from_millis(self.config.summary_timeout_ms.max(15_000));
                 let transcript = format_older_transcript(older);
                 let (sys_prompt, user_prompt) =
                     self.build_handoff_prompt(&transcript, &touched_files, &active_todos);
@@ -890,22 +908,25 @@ impl PreStepHook for HandoffPlugin {
                         ChatMessage::user(user_prompt),
                     ],
                     tools: Vec::new(),
-                    temperature: Some(0.0),
+                    temperature: Some(self.config.summary_temperature),
                     top_p: None,
                     max_tokens: self.config.summary_max_tokens,
                     seed: None,
-                    reasoning_effort: None,
-                    stream: false,
+                    reasoning_effort: self.config.summary_reasoning_effort.clone(),
+                    stream: true,
                     logprobs: false,
                     top_logprobs: None,
                     return_token_ids: false,
                     prompt_token_ids: None,
                     extra_body: serde_json::Map::new(),
                 };
-                ctx.llm
-                    .complete(&standalone_req)
-                    .await
-                    .map(|resp| resp.content.unwrap_or_default().trim().to_string())
+                match tokio::time::timeout(call_timeout, ctx.llm.complete(&standalone_req)).await {
+                    Ok(res) => res.map(|resp| resp.content.unwrap_or_default().trim().to_string()),
+                    Err(_) => Err(anyhow::anyhow!(
+                        "standalone handoff call timed out after {}ms",
+                        call_timeout.as_millis()
+                    )),
+                }
             }
         };
 
@@ -1063,6 +1084,9 @@ mod tests {
         assert!(cfg.cache_priority);
         assert_eq!(cfg.mode, HandoffMode::Structured);
         assert_eq!(cfg.summary_max_tokens, None);
+        assert!((cfg.summary_temperature - 0.6).abs() < 1e-6);
+        assert_eq!(cfg.summary_reasoning_effort.as_deref(), Some("none"));
+        assert_eq!(cfg.summary_timeout_ms, 180_000);
     }
 
     #[test]

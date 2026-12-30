@@ -93,8 +93,10 @@ pub struct ForkInspectorConfig {
     pub max_inspector_steps: u32,
     /// Optional hard output token cap per inspector LLM call (`None` by default = no artificial truncation; lets the serving endpoint / thinking model use its full output limit).
     pub max_inspector_tokens: Option<u32>,
-    /// Sampling temperature for the forked inspector call (default: `0.0`).
+    /// Sampling temperature for the forked inspector call (default: `0.6`; avoids greedy `T=0.0` repetition loops on reasoning models).
     pub temperature: f32,
+    /// Optional reasoning effort for inspector calls (default: `Some("medium")` for crisp verification within the review budget).
+    pub reasoning_effort: Option<String>,
     /// Optional model override for heterogeneous critic reviews (`None` = prefix-shared same model).
     pub inspector_model: Option<String>,
     /// Wall-clock timeout in milliseconds for one forked inspector review (default: `360_000`).
@@ -113,7 +115,8 @@ impl Default for ForkInspectorConfig {
             min_steps: 2,
             max_inspector_steps: 10,
             max_inspector_tokens: None,
-            temperature: 0.0,
+            temperature: 0.6,
+            reasoning_effort: Some("medium".to_string()),
             inspector_model: None,
             timeout_ms: 360_000,
             goal_gated: false,
@@ -850,8 +853,8 @@ impl ForkInspectorPlugin {
                 top_p: None,
                 max_tokens: self.config.max_inspector_tokens,
                 seed: None,
-                reasoning_effort: None,
-                stream: false,
+                reasoning_effort: self.config.reasoning_effort.clone(),
+                stream: true,
                 logprobs: false,
                 top_logprobs: None,
                 return_token_ids: false,
@@ -933,8 +936,8 @@ impl ForkInspectorPlugin {
                     top_p: None,
                     max_tokens: self.config.max_inspector_tokens,
                     seed: None,
-                    reasoning_effort: None,
-                    stream: false,
+                    reasoning_effort: self.config.reasoning_effort.clone(),
+                    stream: true,
                     logprobs: false,
                     top_logprobs: None,
                     return_token_ids: false,

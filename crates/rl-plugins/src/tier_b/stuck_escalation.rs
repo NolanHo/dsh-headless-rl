@@ -38,8 +38,10 @@ pub struct StuckEscalationConfig {
     pub min_steps: u32,
     /// Maximum read-only tool steps per diagnosis call (default: `6`).
     pub max_diagnoser_steps: u32,
-    /// Sampling temperature for the diagnoser (default: `0.0`).
+    /// Sampling temperature for the diagnoser (default: `0.6`; avoids greedy `T=0.0` repetition loops on reasoning models).
     pub temperature: f32,
+    /// Optional reasoning effort for diagnoser calls (default: `Some("medium")`).
+    pub reasoning_effort: Option<String>,
     /// Optional stronger/different model ID for the diagnoser (`None` = current rollout model).
     pub diagnoser_model: Option<String>,
     /// Wall-clock timeout in ms for one diagnosis (default: `240_000`).
@@ -53,7 +55,8 @@ impl Default for StuckEscalationConfig {
             max_escalations: 2,
             min_steps: 6,
             max_diagnoser_steps: 6,
-            temperature: 0.0,
+            temperature: 0.6,
+            reasoning_effort: Some("medium".to_string()),
             diagnoser_model: None,
             timeout_ms: 240_000,
         }
@@ -241,8 +244,8 @@ impl StuckEscalationPlugin {
                 top_p: None,
                 max_tokens: None,
                 seed: None,
-                reasoning_effort: None,
-                stream: false,
+                reasoning_effort: self.config.reasoning_effort.clone(),
+                stream: true,
                 logprobs: false,
                 top_logprobs: None,
                 return_token_ids: false,

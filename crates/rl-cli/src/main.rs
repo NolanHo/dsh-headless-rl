@@ -255,8 +255,8 @@ struct SharedEndpointArgs {
     #[arg(long, env = "DSH_RL_FORK_INSPECTOR_MODEL")]
     fork_inspector_model: Option<String>,
 
-    /// Sampling temperature for `ForkInspectorPlugin` critic calls (default: 0.0).
-    #[arg(long, env = "DSH_RL_FORK_INSPECTOR_TEMPERATURE", default_value_t = 0.0)]
+    /// Sampling temperature for `ForkInspectorPlugin` critic calls (default: 0.6).
+    #[arg(long, env = "DSH_RL_FORK_INSPECTOR_TEMPERATURE", default_value_t = 0.6)]
     fork_inspector_temperature: f32,
 
     /// Maximum `REJECT` continuation rounds for `ForkInspectorPlugin` (default: 2).
